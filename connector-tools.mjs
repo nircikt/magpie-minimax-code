@@ -128,10 +128,29 @@ function routeOf(t) {
   return { provider: r.provider, provider_tool_name: r.provider_tool_name, runtime_tool_name: r.runtime_tool_name }
 }
 
-// catalog reads the account's connected tools. It is deliberately not
-// cached: a different account (or a changed connection) answers a
-// different list, and a stale route would call the wrong provider.
+// catalog reads the account's connected tools. It stays fresh for the
+// tools plugin, whose request is long-lived and whose account can change
+// connections at any time. A media operation, though, builds one request
+// for all its connector calls (upload → generate → asset url, or submit →
+// query → content); re-reading the same account's list at each step
+// multiplies one image into several identical list calls. Such a request
+// carries a per-operation catalogCache slot: the first read is shared by
+// the rest of that operation, and a failed read is never cached. The slot
+// is bound to the request, so a different account can never share it.
 async function catalog(request, site, signal, account) {
+  const cache = request?.catalogCache
+  const key = site + "|" + (account ?? "")
+  const hit = cache?.get(key)
+  if (hit) return hit
+  const pending = readCatalog(request, site, signal, account)
+  if (cache) {
+    cache.set(key, pending)
+    pending.catch(() => { if (cache.get(key) === pending) cache.delete(key) })
+  }
+  return pending
+}
+
+async function readCatalog(request, site, signal, account) {
   const body = await request(site, LIST_PATH, {}, { signal, timeoutMs: LIST_MS, account })
   const b = obj(body)
   if (!b || !Array.isArray(b.tools)) throw new Error("MiniMax connector list: malformed response (no tools array)")

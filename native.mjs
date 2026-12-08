@@ -193,7 +193,8 @@ export function createSearchHook(site, post) {
         const body = { query: q }
         if (Number.isInteger(count) && count > 0) body.count = count
         ctx.abort?.throwIfAborted?.()
-        const env = await post(a.access, "/mavis/api/v1/mcp/web_search", body, { signal: ctx.abort, timeoutMs: 120000 })
+        // Stay under the 55s tool-host budget; 120s could never fire first.
+        const env = await post(a.access, "/mavis/api/v1/mcp/web_search", body, { signal: ctx.abort, timeoutMs: 50000 })
         const { base_resp: _b, statusInfo: _s, ...payload } = env && typeof env === "object" ? env : {}
         return pagesFrom(payload)
       },

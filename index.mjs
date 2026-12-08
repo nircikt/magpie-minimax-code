@@ -567,7 +567,11 @@ async function accountCall(site, path, opts, what) {
   const origin = opts?.origin ?? site.agent
   const send = (o) => {
     const { url, init } = signed(site, path, { ...opts, origin: o })
-    return siteFetch(site, url, { ...init, signal: AbortSignal.timeout(15000) }, what)
+    // Keep the per-host timeout (the fallback host needs its own budget),
+    // but honour a caller's cancellation too — the usage card's host signal
+    // is the only way magpie can stop a slow card read.
+    const signal = AbortSignal.any([AbortSignal.timeout(15000), ...(opts?.signal ? [opts.signal] : [])])
+    return siteFetch(site, url, { ...init, signal }, what)
   }
   let res
   try {
@@ -593,8 +597,8 @@ async function accountCall(site, path, opts, what) {
 }
 
 // identity is who the account is: its MiniMax user id, email and name.
-async function identity(site, access) {
-  const env = await accountCall(site, "/v1/api/user/info", { access }, "account")
+async function identity(site, access, signal) {
+  const env = await accountCall(site, "/v1/api/user/info", { access, signal }, "account")
   const d = obj(env.data)
   const u = obj(d?.userInfo) ?? obj(d?.user_info) ?? obj(env.userInfo) ?? obj(env.user_info)
   const id = str(u, "realUserID") ?? str(u, "real_user_id")
@@ -626,10 +630,10 @@ function membershipOf(e) {
 
 // membership is the account's plan and credits: its own workspace's
 // (workspace_type 0), with what the membership API says of that workspace.
-async function membership(site, access, userID) {
+async function membership(site, access, userID, signal) {
   let ws
   try {
-    const env = await accountCall(site, "/matrix/api/v1/user/get_user_extra_info", { access, userID, body: {} }, "workspace")
+    const env = await accountCall(site, "/matrix/api/v1/user/get_user_extra_info", { access, userID, body: {}, signal }, "workspace")
     const list = Array.isArray(env.workspaces) ? env.workspaces : Array.isArray(env.data?.workspaces) ? env.data.workspaces : []
     for (const w of list) {
       if (num(w?.workspace_type) !== 0) continue
@@ -642,7 +646,7 @@ async function membership(site, access, userID) {
   } catch (e) {
     if (e instanceof AccountRefused || e instanceof OtherSite) throw e
     try {
-      return membershipOf(await accountCall(site, "/matrix/api/v1/commerce/get_membership_info", { access, userID, body: {} }, "membership"))
+      return membershipOf(await accountCall(site, "/matrix/api/v1/commerce/get_membership_info", { access, userID, body: {}, signal }, "membership"))
     } catch (e2) {
       // neither is on this site: the international one answers both with
       // 404 "404 page not found" (#666), so its plan is unknown, not Free,
@@ -653,7 +657,7 @@ async function membership(site, access, userID) {
   }
   if (!ws) return {}
   try {
-    const m = membershipOf(await accountCall(site, "/matrix/api/v1/commerce/get_membership_info", { access, userID, body: { workspace_id: ws.id } }, "membership"))
+    const m = membershipOf(await accountCall(site, "/matrix/api/v1/commerce/get_membership_info", { access, userID, body: { workspace_id: ws.id }, signal }, "membership"))
     const has = ws.m.hasTokenPlan === true || m.hasTokenPlan === true ? true : ws.m.hasTokenPlan === false || m.hasTokenPlan === false ? false : undefined
     return { ...ws.m, ...m, ...(has !== undefined ? { hasTokenPlan: has } : {}), ...(ws.m.opGroupId || m.opGroupId ? { opGroupId: ws.m.opGroupId ?? m.opGroupId } : {}) }
   } catch (e) {
@@ -743,16 +747,17 @@ const CONSOLE_MS = 5000
 const FALLBACK_MS = 10000
 
 // planQuota asks the console's own reply first, then coding_plan/remains.
-async function planQuota(site, access, group) {
+async function planQuota(site, access, group, signal) {
   const headers = { Accept: "application/json", Authorization: "Bearer " + access, ...(group ? { "X-Group-Id": group } : {}) }
+  const withSignal = (ms) => AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])])
   try {
-    const res = await siteFetch(site, site.platform + "/backend/account/token_plan/remains_percent", { headers, signal: AbortSignal.timeout(CONSOLE_MS) }, "M Plan")
+    const res = await siteFetch(site, site.platform + "/backend/account/token_plan/remains_percent", { headers, signal: withSignal(CONSOLE_MS) }, "M Plan")
     if (res.ok) {
       const body = await res.json()
       if (Array.isArray(body?.model_remains) && body.model_remains.length && !body.base_resp?.status_code) return planWindows(body)
     }
   } catch {}
-  const res = await siteFetch(site, site.platform + "/v1/api/openplatform/coding_plan/remains", { headers, signal: AbortSignal.timeout(FALLBACK_MS) }, "M Plan")
+  const res = await siteFetch(site, site.platform + "/v1/api/openplatform/coding_plan/remains", { headers, signal: withSignal(FALLBACK_MS) }, "M Plan")
   if (!res.ok) throw new Error(`M Plan: HTTP ${res.status}`)
   return planWindows(await res.json())
 }
@@ -760,11 +765,11 @@ async function planQuota(site, access, group) {
 // planTitle is the subscription's name as the console says it,
 // "TokenPlanMax-年度会员"; undefined when it can't be read, and usageOf names
 // the tier instead.
-async function planTitle(site, access, group) {
+async function planTitle(site, access, group, signal) {
   try {
     const res = await siteFetch(site, site.platform + "/v1/api/openplatform/charge/combo/cycle_audio_resource_package?biz_line=2&cycle_type=1&resource_package_type=7", {
       headers: { Accept: "application/json", Authorization: "Bearer " + access, ...(group ? { "X-Group-Id": group } : {}) },
-      signal: AbortSignal.timeout(CONSOLE_MS),
+      signal: AbortSignal.any([AbortSignal.timeout(CONSOLE_MS), ...(signal ? [signal] : [])]),
     }, "M Plan")
     if (!res.ok) return undefined
     const t = (await res.json())?.current_subscribe?.current_subscribe_title
@@ -798,13 +803,15 @@ const RESET_PAGES = 5
 
 // resetCards is the account's cards that can still be used, the one that
 // runs out first first.
-async function resetCards(site, access, group, now = Date.now()) {
+async function resetCards(site, access, group, now = Date.now(), signal) {
   const headers = { Accept: "application/json", Authorization: "Bearer " + access, ...(group ? { "X-Group-Id": group } : {}) }
   const out = []
-  // every page within the console's 5 seconds, beside the plan's windows
-  const signal = AbortSignal.timeout(CONSOLE_MS)
+  // Each page gets its own console budget: a shared signal let one slow
+  // page spend all five seconds and made every later page fail at once.
+  // A caller's signal (the usage card's host) still caps them all.
+  const pageSignal = () => AbortSignal.any([AbortSignal.timeout(CONSOLE_MS), ...(signal ? [signal] : [])])
   for (let page = 1; page <= RESET_PAGES; page++) {
-    const res = await siteFetch(site, `${site.platform}/backend/account/reset_card/list?page=${page}&size=${RESET_PAGE}`, { headers, signal }, "reset cards")
+    const res = await siteFetch(site, `${site.platform}/backend/account/reset_card/list?page=${page}&size=${RESET_PAGE}`, { headers, signal: pageSignal() }, "reset cards")
     if (!res.ok) throw new Error(`reset cards: HTTP ${res.status}`)
     const body = await res.json()
     baseOk(body, "reset cards")
@@ -912,15 +919,15 @@ function amountOf(v, clampNegative = false) {
 
 // ledgerBatches is the batches of every page, or null when the list
 // couldn't be read whole: a part of the ledger would tell a wrong share.
-async function ledgerBatches(site, access, userID, budgetMs = LEDGER_BUDGET_MS) {
+async function ledgerBatches(site, access, userID, budgetMs = LEDGER_BUDGET_MS, signal) {
   const out = []
   const deadline = Date.now() + budgetMs
   for (let page = 1; page <= LEDGER_PAGES; page++) {
     // No time left for another page: an unfinished ledger must not count as
     // a whole one, so return null and leave the balance alone.
-    if (Date.now() >= deadline) return null
+    if (Date.now() >= deadline || signal?.aborted) return null
     const env = await accountCall(site, "/minimax-cloud/api/v1/credit/details", {
-      access, userID, origin: site.agent,
+      access, userID, origin: site.agent, signal,
       query: { ...CHECKIN_QUERY, page_number: String(page), page_size: String(LEDGER_PAGE), include_expired: "true" },
     }, "credits")
     const d = Array.isArray(env.details) ? env : obj(env.data)
@@ -1046,6 +1053,76 @@ async function checkinOf(site, access, userID) {
   }
   if (today.status === 4) return { outcome: "ineligible" }
   return { outcome: "inactive" } // 1: the day hasn't started
+}
+
+// A streamed answer can get stuck after its headers: MiniMax sometimes
+// answers 200 + text/event-stream and then sends only ": keepalive" while
+// the model is rate-limited, with no real event ever. A header timeout
+// already spent by then cannot catch it, and the host has been seen to
+// swallow AbortSignal. So watch the body itself: only a real "data:" line
+// renews the timer (a comment/heartbeat does not), and going idle injects
+// an error event and ends the stream. Bytes are otherwise passed through
+// untouched, and a client that breaks early cancels the upstream reader.
+const BODY_IDLE_MS = 45000
+function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
+  if (!res.ok || !res.body || !/text\/event-stream/i.test(res.headers.get("content-type") ?? "")) return res
+  const input = res.body.getReader()
+  const enc = new TextEncoder()
+  const decoder = new TextDecoder()
+  let buf = ""
+  let timer
+  let idleReject
+  const arm = () => {
+    clearTimeout(timer)
+    if (!idleMs) return
+    idleReject = new Promise((_, rej) => {
+      timer = setTimeout(() => rej(Object.assign(new Error(`stream body idle ${idleMs}ms`), { bodyIdle: true })), idleMs)
+    })
+    idleReject.catch(() => {}) // a race that already lost must not reject unhandled
+  }
+  arm()
+  const stream = new ReadableStream({
+    async pull(ctrl) {
+      try {
+        // A heartbeat resolves read() but does not renew the timer, so a
+        // genuinely stalled body still trips the watchdog.
+        const { done, value } = idleMs ? await Promise.race([input.read(), idleReject]) : await input.read()
+        if (done) {
+          clearTimeout(timer)
+          ctrl.close()
+          return
+        }
+        ctrl.enqueue(value)
+        buf += decoder.decode(value, { stream: true })
+        const parts = buf.split(/\r?\n\r?\n/)
+        buf = parts.pop() ?? ""
+        let sawData = false
+        for (const part of parts) {
+          if (part.split(/\r?\n/).some((line) => line.startsWith("data:"))) { sawData = true; break }
+        }
+        if (sawData) arm() // only real data events count as life
+      } catch (e) {
+        clearTimeout(timer)
+        if (e?.bodyIdle) {
+          ctrl.enqueue(enc.encode('event: error\ndata: {"type":"error","error":{"type":"body_idle_timeout","message":"the answer stopped streaming; please retry"}}\n\n'))
+        } else {
+          ctrl.error(e)
+          try { await input.cancel() } catch {}
+          return
+        }
+        try { await input.cancel() } catch {}
+        ctrl.close()
+      }
+    },
+    async cancel(reason) {
+      clearTimeout(timer)
+      try { await input.cancel(reason) } catch {}
+    },
+  })
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
 
 // ---- requests -----------------------------------------------------------------
@@ -1293,6 +1370,12 @@ function accountSession(site, client, accountID = site.id) {
     const force = rejected !== undefined
     if (!force && !(a.expires && Date.now() >= a.expires - EARLY_MS)) return { a, renewed: newer }
     if (!a.refresh) {
+      // force means this exact token was just turned away by MiniMax. With
+      // no refresh token there is nothing to replace it, so handing it back
+      // only buys a second guaranteed 401 on the retry. Mark the sign-in
+      // spent instead so the host asks the user to sign in again. Without a
+      // refusal, a token still inside its life is used as-is.
+      if (force) throw new SignInExpired(site)
       if (Date.now() < a.expires) return { a, renewed: newer }
       throw new SignInExpired(site)
     }
@@ -1407,7 +1490,8 @@ function makePlugin(site) {
                 // waits for the last. Asked uncompressed, it sends the
                 // events as they come.
                 headers.set("accept-encoding", "identity")
-                return siteFetch(site, url, { ...init, method: init?.method ?? req?.method ?? "POST", headers, body }, "chat")
+                const send = () => siteFetch(site, url, { ...init, method: init?.method ?? req?.method ?? "POST", headers, body }, "chat")
+                return send().then((r) => withStreamWatchdog(r))
               }
               let { a, renewed: did } = await fresh(getAuth)
               // A 401 is renewed per tool call inside the transport, and
@@ -1451,7 +1535,12 @@ function makePlugin(site) {
           }
         },
         // the account's credits and M Plan
-        async usage(getAuth) {
+        async usage(getAuth, provider, opts) {
+          // magpie passes a cancellation signal as the third argument
+          // (contract: usage(getAuth, provider, {signal,...})). Honour it on
+          // every account call below so a card it no longer needs stops.
+          const signal = opts?.signal
+          if (signal?.aborted) return { error: "cancelled", signIn: "kept" }
           const auth = await getAuth()
           if (auth?.type !== "oauth" || !auth.access) return { error: "not signed in" }
           let a, did
@@ -1461,8 +1550,8 @@ function makePlugin(site) {
             return { error: e?.message ?? String(e), ...(e?.signIn ? { signIn: e.signIn } : {}) }
           }
           try {
-            const who = a.realUserID ? { realUserID: a.realUserID, email: a.email, name: a.name } : await identity(site, a.access)
-            const m = await membership(site, a.access, who.realUserID)
+            const who = a.realUserID ? { realUserID: a.realUserID, email: a.email, name: a.name } : await identity(site, a.access, signal)
+            const m = await membership(site, a.access, who.realUserID, signal)
             let windows = []
             let error
             let title
@@ -1470,13 +1559,13 @@ function makePlugin(site) {
             if (m.hasTokenPlan && m.opGroupId) {
               // asked together: a stalled title costs its 5 seconds at most, not 5 more after the windows
               ;[windows, title, cards] = await Promise.all([
-                planQuota(site, a.access, m.opGroupId).catch((e) => {
+                planQuota(site, a.access, m.opGroupId, signal).catch((e) => {
                   error = e?.message ?? String(e)
                   return []
                 }),
-                planTitle(site, a.access, m.opGroupId),
+                planTitle(site, a.access, m.opGroupId, signal),
                 // the reset cards; none shown when they can't be read
-                resetCards(site, a.access, m.opGroupId).catch(() => []),
+                resetCards(site, a.access, m.opGroupId, Date.now(), signal).catch(() => []),
               ])
             }
             const resets = resetsOf(cards)
@@ -1484,7 +1573,7 @@ function makePlugin(site) {
             // (#393); beside an M Plan they are its fallback, aside. A
             // ledger that can't be read leaves the balance alone.
             try {
-              const b = await ledgerBatches(site, a.access, who.realUserID)
+              const b = await ledgerBatches(site, a.access, who.realUserID, LEDGER_BUDGET_MS, signal)
               const cw = b && creditsWindow(b)
               if (cw) windows = [...windows, m.hasTokenPlan ? { ...cw, aside: true } : cw]
             } catch {}
@@ -1684,7 +1773,7 @@ async function postTool(site, access, path, body, { signal, timeoutMs = 30000 } 
 function makeTokenRequest(site, access, renewAccess) {
   let current = access
   const secrets = new Set([access])
-  return async (siteID, path, body, { signal, timeoutMs = 30000 } = {}) => {
+  const request = async (siteID, path, body, { signal, timeoutMs = 30000 } = {}) => {
     if (siteID !== site.id) throw new Error("account must belong to the selected MiniMax Code site")
     const abort = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])
     abort.throwIfAborted()
@@ -1709,6 +1798,13 @@ function makeTokenRequest(site, access, renewAccess) {
       throw e
     }
   }
+  // One connector-catalog read per media operation. This request is made
+  // fresh for each chat fetch and is bound to one account, so every tool
+  // call in that operation (upload, generate, asset url…) can safely share
+  // the first catalog read. catalog() only uses this slot when present; the
+  // tools plugin's long-lived request stays fresh as before.
+  request.catalogCache = new Map()
+  return request
 }
 
 function createToolRequest({ client, directory }) {
@@ -1791,4 +1887,4 @@ export const MiniMaxCodeAuthPlugin = makePlugin(SITES["minimax-code"])
 export const MiniMaxCodeGlobalAuthPlugin = makePlugin(SITES["minimax-code-global"])
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, resetCards, resetsOf, useReset, RESET_ACTION, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf, unreached }
+export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, resetCards, resetsOf, useReset, RESET_ACTION, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf, unreached, withStreamWatchdog }

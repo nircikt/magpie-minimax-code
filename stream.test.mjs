@@ -4,7 +4,7 @@
 // waits for the last. Asked uncompressed, it sends the events as they come.
 import "./nonet.mjs"
 import { afterEach, expect, test } from "bun:test"
-import { MiniMaxCodeGlobalAuthPlugin } from "./index.mjs"
+import { MiniMaxCodeGlobalAuthPlugin, _internal } from "./index.mjs"
 import { fakeMiniMax } from "./fake.mjs"
 
 let f
@@ -70,4 +70,67 @@ test("the answer comes uncompressed, as the events come", async () => {
   // the events arrive while the answer is still being made, not at its end
   expect(at.length).toBe(events.length)
   expect(at[at.length - 1] - at[0]).toBeGreaterThan(150)
+})
+
+// ---- body idle watchdog ------------------------------------------------------
+// A 200 + text/event-stream can go quiet after its headers (only keepalive
+// comments arrive). The watchdog must end it with an error event instead of
+// leaving the caller's reader hanging forever.
+
+const evStream = (chunks) => new Response(
+  new ReadableStream({
+    async pull(c) {
+      if (!chunks.length) return c.close()
+      c.enqueue(new TextEncoder().encode(chunks.shift()))
+      await Bun.sleep(20)
+    },
+  }),
+  { status: 200, headers: { "content-type": "text/event-stream" } },
+)
+const drain = async (res) => {
+  const r = res.body.getReader(), parts = []
+  for (;;) { const { done, value } = await r.read(); if (done) break; parts.push(new TextDecoder().decode(value)) }
+  return parts.join("")
+}
+
+// a stream that emits one chunk then hangs — what a rate-limited model does
+const hangStream = (first) => new Response(
+  new ReadableStream({
+    async pull(c) {
+      if (first) { c.enqueue(new TextEncoder().encode(first)); first = null; return }
+      await new Promise(() => {}) // never answers until the watchdog cancels it
+    },
+  }),
+  { status: 200, headers: { "content-type": "text/event-stream" } },
+)
+
+test("keepalive-only stream is ended with an error event on body idle", async () => {
+  // a heartbeat then silence: the heartbeat must not renew the timer
+  const res = _internal.withStreamWatchdog(hangStream(": keepalive\n\n"), 60)
+  const text = await drain(res)
+  expect(text).toContain("body_idle_timeout")
+  expect(text).toContain("event: error")
+})
+
+test("a real data line renews the watchdog and passes through untouched", async () => {
+  const chunks = ["event: x\ndata: {\"a\":1}\n\n"]
+  for (let i = 0; i < 4; i++) chunks.push(": keepalive\n\n")
+  chunks.push("event: y\ndata: {\"b\":2}\n\n")
+  const res = _internal.withStreamWatchdog(evStream(chunks), 200)
+  const text = await drain(res)
+  expect(text).not.toContain("body_idle_timeout")
+  expect(text).toContain('data: {"a":1}')
+  expect(text).toContain('data: {"b":2}')
+})
+
+test("CRLF data lines renew the watchdog", async () => {
+  const res = _internal.withStreamWatchdog(evStream(["event: x\r\ndata: 1\r\n\r\n", ": keepalive\r\n\r\n"]), 80)
+  const text = await drain(res)
+  expect(text).not.toContain("body_idle_timeout")
+  expect(text).toContain("data: 1")
+})
+
+test("a non-SSE response passes through untouched", async () => {
+  const plain = new Response('{"ok":true}', { headers: { "content-type": "application/json" } })
+  expect(_internal.withStreamWatchdog(plain, 10)).toBe(plain)
 })

@@ -287,3 +287,27 @@ test("a ledger that runs over its budget stops early and is not counted as whole
   expect(pages).toBeLessThan(10) // stopped on budget, not after all pages
   expect(Date.now() - start).toBeLessThan(500)
 })
+
+test("an already-cancelled usage card makes no account call", async () => {
+  f = fakeMiniMax()
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const ac = new AbortController()
+  ac.abort()
+  const u = await hooks.auth.usage(async () => auth, "minimax-code", { signal: ac.signal })
+  expect(u.signIn).toBe("kept")
+  expect(f.seen.length).toBe(0) // host cancelled before any network
+})
+
+test("the usage card honours a host signal aborted mid-read", async () => {
+  f = fakeMiniMax()
+  const ac = new AbortController()
+  // identity never answers until the host cancels
+  f.route("POST /v1/api/user/info", async () => {
+    await new Promise((r) => setTimeout(r, 400))
+    return json({ data: { userInfo: { realUserID: "u-1" } }, base_resp: { status_code: 0 } })
+  })
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  setTimeout(() => ac.abort(), 30)
+  const u = await hooks.auth.usage(async () => auth, "minimax-code", { signal: ac.signal })
+  expect(u.error).toBeDefined()
+})

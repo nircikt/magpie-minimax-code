@@ -124,6 +124,21 @@ test("a token MiniMax turns away is refreshed once and the request sent again", 
   expect(s.auth.access).toBe("new")
 })
 
+test("a refused token with no refresh is not sent twice — it signs out", async () => {
+  f = fakeMiniMax()
+  let messages = 0
+  f.route("POST /mavis/api/v1/llm/v1/messages", (r) => {
+    messages++
+    return json({ type: "error", error: { type: "authentication_error", message: "token expired" } }, 401)
+  })
+  // no refresh token: once MiniMax refuses "old" there is nothing to replace it
+  const s = store({ access: "old", refresh: undefined, expires: Date.now() + 3600_000 })
+  const hooks = await MiniMaxCodeAuthPlugin({ client: s.client })
+  const e = await chat(await hooks.auth.loader(s.getAuth)).catch((e) => e)
+  expect(e.signIn).toBe("expired")
+  expect(messages).toBe(1) // the refused token is never replayed
+})
+
 // MiniMax spends a refresh token once: the tests below each check the one
 // it was given isn't sent again.
 

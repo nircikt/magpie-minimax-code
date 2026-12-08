@@ -112,6 +112,20 @@ test("every page is read up to the total", async () => {
   expect(f.seen.filter((r) => r.path === "/backend/account/reset_card/list").map((r) => r.query.get("page"))).toEqual(["1", "2"])
 })
 
+test("the caller's signal stops reset-card paging mid-way", async () => {
+  f = fakeMiniMax()
+  account(f)
+  const ac = new AbortController()
+  const now = Date.now()
+  f.route("GET /backend/account/reset_card/list", (r) => {
+    if (Number(r.query.get("page")) === 1) ac.abort() // host loses interest after page 1
+    return json({ cards: [card("c1", now + day)], total: 100, base_resp: ok })
+  })
+  const cards = await _internal.resetCards(_internal.SITES["minimax-code"], "tok", "grp-7", Date.now(), ac.signal).catch(() => [])
+  expect(f.seen.filter((r) => r.path === "/backend/account/reset_card/list").length).toBeLessThan(5)
+  expect(Array.isArray(cards)).toBe(true)
+})
+
 test("the button uses the reset that runs out first, as the console sends it", async () => {
   f = fakeMiniMax()
   account(f)

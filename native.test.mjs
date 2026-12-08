@@ -79,7 +79,7 @@ test("the search hook posts web_search with the signed-in account and returns pa
     { getAuth: async () => ({ access: "tok-1", type: "oauth" }) },
   )
   expect(pages).toEqual([{ title: "T MiniMax", url: "https://example.com/3", text: "ok", age: "" }])
-  expect(calls[0]).toEqual({ access: "tok-1", path: SEARCH, body: { query: "MiniMax", count: 3 }, timeoutMs: 120000 })
+  expect(calls[0]).toEqual({ access: "tok-1", path: SEARCH, body: { query: "MiniMax", count: 3 }, timeoutMs: 50000 })
 })
 
 test("the search hook refuses an empty query and a missing sign-in", async () => {
@@ -526,7 +526,9 @@ test("a 401 on the media path is renewed and the second ask succeeds", async () 
     expect(res.status).toBe(200)
     expect(res.headers.get("X-Magpie-Sign-In")).toBe("renewed")
     expect(await res.json()).toMatchObject({ data: [{ url: "https://cdn.example/b.png" }] })
-    expect(lists).toBe(3) // failed list, then generate_image list + get_asset_url list
+    // the failed list (old token) is never cached; the one good read with
+    // the renewed token is shared by generate_image and get_asset_url
+    expect(lists).toBe(2)
     const tokens = f.seen.filter((s) => s.path === LIST || s.path === CALL).map((s) => s.headers.get("authorization"))
     expect(tokens[0]).toBe("Bearer tok")
     expect(tokens.slice(1).every((h) => h === "Bearer tok-2")).toBe(true)

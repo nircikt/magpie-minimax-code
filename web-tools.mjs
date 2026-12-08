@@ -36,7 +36,9 @@ export function createWebTools(request) {
         if (input.freshness !== undefined && !freshness.includes(input.freshness)) throw new Error("invalid freshness")
         if (input.search_type !== undefined && !searchTypes.includes(input.search_type)) throw new Error("invalid search_type")
         ctx.abort?.throwIfAborted()
-        const { base_resp, ...payload } = await request(site, "/mavis/api/v1/mcp/web_search", input, { account, signal: ctx.abort, timeoutMs: 120000 })
+        // The tool host cuts a call at 55s; a 120s internal timeout can
+        // never fire first and only hides the real budget. Stay under it.
+        const { base_resp, ...payload } = await request(site, "/mavis/api/v1/mcp/web_search", input, { account, signal: ctx.abort, timeoutMs: 50000 })
         return payload
       },
     },
