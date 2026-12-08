@@ -22,6 +22,28 @@ function store(a) {
 const chat = (opts) => opts.fetch(opts.baseURL + "/messages", { method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"MiniMax-M3","messages":[]}' })
 const ok = () => json({ type: "message", content: [] })
 
+// The usage card must end the moment its host signal fires, even while a
+// refresh is still in flight — but the shared renewal itself keeps going and
+// saves, so the chat requests waiting on it are not failed.
+test("a cancelled usage card ends at once and leaves the shared refresh alive", async () => {
+  f = fakeMiniMax()
+  let refreshDone = false
+  f.route("POST /oauth2/token", async () => { await Bun.sleep(1500); refreshDone = true; return json({ access_token: "new", refresh_token: "r2", token_type: "Bearer", expires_in: 3600 }) })
+  f.route("POST /mavis/api/v1/llm/v1/messages", ok)
+  const s = store({ access: "old", refresh: "r1", expires: Date.now() - 1 })
+  const hooks = await MiniMaxCodeAuthPlugin({ client: s.client })
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 50)
+  const start = Date.now()
+  const u = await hooks.auth.usage(s.getAuth, "minimax-code", { signal: ac.signal })
+  expect(Date.now() - start).toBeLessThan(500)
+  expect(u.error).toBe("cancelled")
+  // the renewal in flight finishes on its own and is saved
+  await Bun.sleep(1600)
+  expect(refreshDone).toBe(true)
+  expect(s.saves[0]?.body).toMatchObject({ access: "new", refresh: "r2" })
+})
+
 test("a token about to end is refreshed first and saved", async () => {
   f = fakeMiniMax()
   f.route("POST /oauth2/token", () => json({ access_token: "new", refresh_token: "r2", token_type: "Bearer", expires_in: 3600 }))

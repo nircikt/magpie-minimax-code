@@ -311,3 +311,26 @@ test("the usage card honours a host signal aborted mid-read", async () => {
   const u = await hooks.auth.usage(async () => auth, "minimax-code", { signal: ac.signal })
   expect(u.error).toBeDefined()
 })
+
+// The four concurrent reads after identity/workspace must all get the
+// caller's signal. If any one loses it, that fetch waits out its own 5–10s
+// per-host timeout and the card hangs. Server-side handlers below never
+// answer, so only a propagated cancellation can end the read.
+test("cancelling the card stops all four concurrent account reads", async () => {
+  f = fakeMiniMax()
+  account(f, { plan: true })
+  const hold = new Promise(() => {}) // never resolves on the server side
+  for (const path of [
+    "GET /backend/account/token_plan/remains_percent",
+    "GET /v1/api/openplatform/charge/combo/cycle_audio_resource_package",
+    "GET /backend/account/reset_card/list",
+    "GET /minimax-cloud/api/v1/credit/details",
+  ]) f.route(path, async () => { await hold })
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 30)
+  const start = Date.now()
+  const u = await hooks.auth.usage(async () => auth, "minimax-code", { signal: ac.signal })
+  expect(Date.now() - start).toBeLessThan(500)
+  expect(u).toBeDefined()
+})

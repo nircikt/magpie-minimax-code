@@ -1093,14 +1093,15 @@ function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
           return
         }
         ctrl.enqueue(value)
+        // Renew on any real "data:" line visible in the bytes so far, not
+        // only on a whole "\n\n"-closed event: a TCP/proxy chunk can split a
+        // line (data: {"a":   /   1}\n\n) and the answer is still arriving.
+        // A line starts at the beginning of the stream or after any newline,
+        // which covers CRLF too. Comments/heartbeats have no "data:" prefix.
         buf += decoder.decode(value, { stream: true })
+        if (/(?:^|\n)data:/.test(buf)) arm()
         const parts = buf.split(/\r?\n\r?\n/)
         buf = parts.pop() ?? ""
-        let sawData = false
-        for (const part of parts) {
-          if (part.split(/\r?\n/).some((line) => line.startsWith("data:"))) { sawData = true; break }
-        }
-        if (sawData) arm() // only real data events count as life
       } catch (e) {
         clearTimeout(timer)
         if (e?.bodyIdle) {
@@ -1123,6 +1124,30 @@ function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
   headers.delete("content-length")
   headers.delete("content-encoding")
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
+}
+
+// raceCancel resolves with p's outcome, but ends early with a { cancelled }
+// rejection when signal fires first. The underlying promise is NOT rejected:
+// callers share it (a renewal in flight is one request for chat, media and
+// the usage card alike), and aborting it would fail the unrelated ones. A
+// late rejection from p is caught and dropped here.
+function raceCancel(p, signal) {
+  if (!signal) return p
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup()
+      const e = new Error("cancelled")
+      e.cancelled = true
+      reject(e)
+    }
+    const cleanup = () => signal.removeEventListener("abort", onAbort)
+    if (signal.aborted) return onAbort()
+    signal.addEventListener("abort", onAbort, { once: true })
+    p.then(
+      (v) => { cleanup(); resolve(v) },
+      (e) => { cleanup(); reject(e) },
+    )
+  })
 }
 
 // ---- requests -----------------------------------------------------------------
@@ -1534,7 +1559,11 @@ function makePlugin(site) {
             },
           }
         },
-        // the account's credits and M Plan
+        // Stop waiting for a promise on cancellation without rejecting the
+        // promise itself: fresh()/spend() shares one in-flight renewal across
+        // chat, media and this card. Passing the signal into that chain would
+        // abort the shared refresh and fail unrelated requests; racing here
+        // ends only the card read, leaving the renewal to finish and save.
         async usage(getAuth, provider, opts) {
           // magpie passes a cancellation signal as the third argument
           // (contract: usage(getAuth, provider, {signal,...})). Honour it on
@@ -1545,8 +1574,9 @@ function makePlugin(site) {
           if (auth?.type !== "oauth" || !auth.access) return { error: "not signed in" }
           let a, did
           try {
-            ;({ a, renewed: did } = await fresh(getAuth))
+            ;({ a, renewed: did } = await raceCancel(fresh(getAuth), signal))
           } catch (e) {
+            if (e?.cancelled) return { error: "cancelled", signIn: "kept" }
             return { error: e?.message ?? String(e), ...(e?.signIn ? { signIn: e.signIn } : {}) }
           }
           try {
@@ -1593,6 +1623,7 @@ function makePlugin(site) {
               signIn: did ? "renewed" : "kept",
             }
           } catch (e) {
+            if (e?.cancelled || (signal?.aborted && e?.name === "AbortError")) return { error: "cancelled", signIn: "kept" }
             return { error: e?.message ?? String(e), signIn: "kept" }
           }
         },

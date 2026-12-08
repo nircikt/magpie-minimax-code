@@ -77,12 +77,12 @@ test("the answer comes uncompressed, as the events come", async () => {
 // comments arrive). The watchdog must end it with an error event instead of
 // leaving the caller's reader hanging forever.
 
-const evStream = (chunks) => new Response(
+const evStream = (chunks, gap = 20) => new Response(
   new ReadableStream({
     async pull(c) {
       if (!chunks.length) return c.close()
       c.enqueue(new TextEncoder().encode(chunks.shift()))
-      await Bun.sleep(20)
+      await Bun.sleep(gap)
     },
   }),
   { status: 200, headers: { "content-type": "text/event-stream" } },
@@ -112,22 +112,33 @@ test("keepalive-only stream is ended with an error event on body idle", async ()
   expect(text).toContain("event: error")
 })
 
-test("a real data line renews the watchdog and passes through untouched", async () => {
-  const chunks = ["event: x\ndata: {\"a\":1}\n\n"]
-  for (let i = 0; i < 4; i++) chunks.push(": keepalive\n\n")
-  chunks.push("event: y\ndata: {\"b\":2}\n\n")
-  const res = _internal.withStreamWatchdog(evStream(chunks), 200)
-  const text = await drain(res)
+// The stream below runs 5 × 70ms = 350ms with an idle of 100ms: it lives
+// only if every data line actually rearms the timer. A test whose chunks
+// all arrive inside the idle window would pass even with renewal disabled.
+test("a live data stream outliving its idle timeout is not killed", async () => {
+  const chunks = Array.from({ length: 5 }, (_, i) => `event: e${i}\ndata: ${i}\n\n`)
+  const text = await drain(_internal.withStreamWatchdog(evStream(chunks, 70), 100))
   expect(text).not.toContain("body_idle_timeout")
-  expect(text).toContain('data: {"a":1}')
-  expect(text).toContain('data: {"b":2}')
+  expect(text).toContain("data: 4")
 })
 
-test("CRLF data lines renew the watchdog", async () => {
-  const res = _internal.withStreamWatchdog(evStream(["event: x\r\ndata: 1\r\n\r\n", ": keepalive\r\n\r\n"]), 80)
-  const text = await drain(res)
+// TCP/proxy chunk boundaries are arbitrary: a data line can arrive split
+// ('data: {"a":' then '1}\n\n'). Renewal must notice the line before the
+// event is closed, or a still-arriving answer is cut off mid-token.
+test("a data line split across chunks renews the watchdog", async () => {
+  const chunks = ['event: x\ndata: {"a":', '1}\n\n', ': ka\n\n', 'event: y\ndata: 2\n\n']
+  const text = await drain(_internal.withStreamWatchdog(evStream(chunks, 60), 150))
   expect(text).not.toContain("body_idle_timeout")
-  expect(text).toContain("data: 1")
+  expect(text).toContain('data: {"a":1}')
+  expect(text).toContain("data: 2")
+})
+
+test("a CRLF data line split across chunks renews the watchdog", async () => {
+  const chunks = ['event: x\r\ndata: {"a":', '1}\r\n\r\n', ': ka\r\n\r\n', 'event: y\r\ndata: 2\r\n\r\n']
+  const text = await drain(_internal.withStreamWatchdog(evStream(chunks, 60), 150))
+  expect(text).not.toContain("body_idle_timeout")
+  expect(text).toContain('data: {"a":1}')
+  expect(text).toContain("data: 2")
 })
 
 test("a non-SSE response passes through untouched", async () => {
