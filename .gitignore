@@ -1,0 +1,5 @@
+node_modules/
+bun.lockb
+*.bak
+*.bak-*
+.DS_Store

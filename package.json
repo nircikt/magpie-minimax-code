@@ -1,0 +1,17 @@
+{
+  "name": "magpie-minimax-code",
+  "version": "1.0.0",
+  "description": "MiniMax Code provider for magpie: device sign-in, credits and M Plan usage, daily check-in, off-peak activity, model catalog and native image/video/speech/web tools",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": { "./server": "./magpie.mjs", ".": "./opencode2.mjs" },
+  "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "magpie.mjs", "connector-tools.mjs", "native.mjs", "matrix-tools.json", "web-tools.mjs", "src/activity.mjs", "README.md"],
+  "keywords": ["magpie", "opencode", "opencode-plugin", "minimax", "mcode", "minimax-code"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/nircikt/magpie-minimax-code.git" },
+  "magpie": {
+    "name": "MiniMax Code",
+    "summary": { "en": "MiniMax Code: device sign-in, credits & M Plan, daily check-in, off-peak 2x activity, and media tools", "zh": "MiniMax Code：设备码登录、积分与 M Plan 用量、每日签到、闲时翻倍活动、图像/视频/语音/联网工具" },
+    "options": { "compactTools": false }
+  }
+}
