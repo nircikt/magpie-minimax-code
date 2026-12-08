@@ -1039,6 +1039,16 @@ async function checkinOf(site, access, userID) {
 // QUOTA says a refusal is about the account's credits or plan running out.
 const QUOTA = /insufficient|balance|credit|quota|exhaust|limit|余额|积分|额度|不足|用完|上限/i
 
+// QUOTA_HINT turns a bare "insufficient balance" into something the user can
+// act on. MiniMax's own wording (e.g. "insufficient balance (1008)") says
+// neither that the plugin is fine nor what to do next; without this the
+// account is rested for another one and the user just sees a 429. Kept in
+// the message so magpie shows it and the agent can relay it.
+const QUOTA_HINT = "每日签到可领积分、23:00–09:00 闲时订阅额度按 0.5× 扣除，或换用 M3.1-Flash；账号余额不足"
+// 尾部的「账号余额不足」不是给用户看的累赘：magpie 网关按错误体文案把 429
+// 分成 failCredit（立即透传）和 failRate（指数退避重试）。「余额不足」同时
+// 命中 creditWords 和 brokeWords，让网关 fail-fast，不再空转 30–50 秒。
+
 // answer is the upstream's answer as magpie reads it: a refusal for running
 // out of credits a 429 (so another account can take over), the sign-in
 // noted as kept, or renewed when this request refreshed it.
@@ -1049,14 +1059,22 @@ async function answer(res, renewed) {
   const text = await res.text()
   headers.delete("content-length")
   headers.delete("content-encoding")
-  if (res.status === 429 || !QUOTA.test(text)) return new Response(text, { status: res.status, statusText: res.statusText, headers })
   let msg = text.trim()
-  try {
-    const v = JSON.parse(text)
-    msg = v?.error?.message ?? v?.message ?? v?.msg ?? v?.base_resp?.status_msg ?? msg
-  } catch {}
+  let v
+  try { v = JSON.parse(text) } catch {}
+  msg = v?.error?.message ?? v?.message ?? v?.msg ?? v?.base_resp?.status_msg ?? msg
+  // Only a refusal that is about credits/plan is a quota exhaustion: a
+  // 429 for rate, or a 403 for something else, is the upstream's answer and
+  // goes on as it came (with its own Retry-After, for instance). Judge the
+  // message, never the whole body: an error.type of "rate_limit_error"
+  // would otherwise match "limit" and turn a plain rate limit into a
+  // false credit warning.
+  if (!QUOTA.test(msg)) return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  // An already-shaped 429 from the upstream stays a 429; a 402/403 becomes
+  // one so magpie can rest this account and take another. Both carry the
+  // hint so the user learns why and what to do, not just a bare number.
   headers.set("content-type", "application/json")
-  return new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached: " + msg } }), { status: 429, statusText: "Too Many Requests", headers })
+  return new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached: " + msg + " · " + QUOTA_HINT } }), { status: 429, statusText: "Too Many Requests", headers })
 }
 
 // ---- the plugins ----------------------------------------------------------------

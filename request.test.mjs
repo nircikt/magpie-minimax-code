@@ -70,7 +70,30 @@ test("credits run out is a 429, so another account takes over", async () => {
   const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
   expect(res.status).toBe(429)
   expect(res.headers.get("X-Magpie-Sign-In")).toBe("kept")
-  expect((await res.json()).error).toEqual({ type: "rate_limit_error", message: "usage limit reached: 积分余额不足" })
+  expect((await res.json()).error).toEqual({ type: "rate_limit_error", message: "usage limit reached: 积分余额不足 · 每日签到可领积分、23:00–09:00 闲时订阅额度按 0.5× 扣除，或换用 M3.1-Flash；账号余额不足" })
+})
+
+test("a bare upstream 429 keeps its status but gains an actionable hint", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ type: "error", error: { type: "permission_error", message: "insufficient balance (1008)" } }, 429))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(429)
+  const e = (await res.json()).error
+  expect(e.type).toBe("rate_limit_error")
+  expect(e.message).toContain("insufficient balance (1008)")
+  expect(e.message).toContain("签到")
+  expect(e.message).toContain("闲时")
+})
+
+test("a 429 that is not about credits keeps its body and Retry-After", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "too many requests" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "7" } }))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(429)
+  expect(res.headers.get("retry-after")).toBe("7")
+  expect((await res.json()).error.message).toBe("too many requests")
 })
 
 test("other refusals go on as they came, the account kept", async () => {
