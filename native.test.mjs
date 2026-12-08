@@ -126,6 +126,19 @@ test("an images/generations request calls generate_image then get_asset_url", as
   expect(calls[1].body.runtime_tool_name).toBe("connector__matrix__get_asset_url")
 })
 
+test("a spent sign-in on the media path bubbles with signIn:expired, not a 502", async () => {
+  let caught
+  try {
+    await handleMediaFetch(
+      "https://agent.minimax.cn/mavis/api/v1/llm/v1/images/generations",
+      { method: "POST", body: JSON.stringify({ model: "MiniMax-Image", prompt: "a cat", n: 1 }) },
+      { request: async () => { throw Object.assign(new Error("signed out"), { signIn: "expired" }) }, siteId: "minimax-code" },
+    )
+  } catch (e) { caught = e }
+  expect(caught).toBeDefined()
+  expect(caught.signIn).toBe("expired")
+})
+
 test("image edits without a reference image are refused; http and ftp URLs are refused", async () => {
   const missing = await handleMediaFetch(
     "https://agent.minimax.cn/mavis/api/v1/llm/v1/images/edits",

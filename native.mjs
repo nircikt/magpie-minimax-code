@@ -250,6 +250,11 @@ export async function handleMediaFetch(url, { method, body, headers, signal } = 
     if (route.kind === "video.get") return await getVideo(request, siteId, route.id, signal)
     return await videoContent(request, siteId, route.id, signal)
   } catch (e) {
+    // A spent sign-in carries signIn:"expired" but no HTTP status. Turning
+    // it into a plain 502 would hide it from the host, which marks the
+    // account signed out only when it sees that flag (the chat path lets
+    // the same error bubble for this reason). Pass it on too.
+    if (e?.signIn) throw e
     const status = e?.status && Number.isInteger(e.status) ? e.status : 502
     return errorResponse(status, e?.message ?? String(e))
   }
@@ -348,7 +353,11 @@ async function videoContent(request, siteId, id, signal) {
   const node = str(result?.node_id ?? result?.success_items?.[0]?.node_id)
   if (!node) throw new Error("MiniMax video returned no node_id")
   const url = await assetUrl(request, siteId, node, signal)
-  const res = await _native.fetch(url, { signal, redirect: "follow" })
+  // The CDN can stall with no bytes at all; bound the download even if the
+  // host's signal is swallowed (as magpie has been seen to do). Same budget
+  // as the signed upload in this file.
+  const download = AbortSignal.any([AbortSignal.timeout(CALL_MS), ...(signal ? [signal] : [])])
+  const res = await _native.fetch(url, { signal: download, redirect: "follow" })
   if (!res.ok) throw new Error("MiniMax video download: HTTP " + res.status)
   const headers = new Headers(res.headers)
   // fetch has already decoded the body: passing these on would have the
@@ -554,7 +563,7 @@ function parseSignedUpload(value) {
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("upload_temp_url returned no upload form")
   if (raw.code !== undefined && Number(raw.code) !== 0) {
-    throw new Error("upload_temp_url: " + (str(raw.message) ?? "request failed") + " (code=" + raw.code + ")")
+    throw new Error("upload_temp_url: " + (str(raw.message) || "request failed") + " (code=" + raw.code + ")")
   }
   const uploadHost = str(raw.upload_host ?? raw.uploadHost ?? raw.upload_url ?? raw.uploadUrl)
   const tempUrl = str(raw.temp_url ?? raw.tempUrl ?? raw.url)

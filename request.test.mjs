@@ -96,6 +96,41 @@ test("a 429 that is not about credits keeps its body and Retry-After", async () 
   expect((await res.json()).error.message).toBe("too many requests")
 })
 
+test("a 429 with no readable message is not read as credits from error.type", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ type: "error", error: { type: "rate_limit_error" } }, 429))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(429)
+  const raw = await res.text()
+  expect(raw).not.toContain("签到")
+  expect(raw).not.toContain("账号余额不足")
+})
+
+test("rate and permission refusals stay as they came, not a credit warning", async () => {
+  for (const message of ["rate limit exceeded", "per-minute rate limit", "insufficient permissions", "token limit reached"]) {
+    f = fakeMiniMax()
+    f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ type: "error", error: { type: "rate_limit_error", message } }, 429))
+    const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+    const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+    expect(res.status).toBe(429)
+    const e = (await res.json()).error
+    expect(e.message).toBe(message)
+    expect(e.message).not.toContain("签到")
+  }
+})
+
+test("the credit wording is found beyond a generic error.message", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ error: { message: "request failed" }, base_resp: { status_msg: "积分余额不足" } }, 402))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(429)
+  const e = (await res.json()).error
+  expect(e.message).toContain("签到")
+  expect(e.message).toContain("账号余额不足")
+})
+
 test("other refusals go on as they came, the account kept", async () => {
   f = fakeMiniMax()
   f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ type: "error", error: { type: "invalid_request_error", message: "bad model" } }, 400))

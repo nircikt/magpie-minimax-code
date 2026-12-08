@@ -304,7 +304,12 @@ async function liveModels(site, access) {
     signal: AbortSignal.timeout(10000),
   })
   let res = await ask(access)
-  if (res.status === 401 || res.status === 403) res = await ask("")
+  if (res.status === 401 || res.status === 403) {
+    // The rejected reply's body is never read; cancel it so the connection
+    // isn't held until GC when the public list is asked instead.
+    await res.body?.cancel()
+    res = await ask("")
+  }
   if (!res.ok) throw new Error(`${site.name}'s models: HTTP ${res.status}`)
   return parseModels(await res.json())
 }
@@ -889,6 +894,11 @@ function credits(b) {
 // Expired. It goes as the check-in's calls go, to the account host.
 const LEDGER_PAGE = 20
 const LEDGER_PAGES = 10
+// A usage card has roughly 20 seconds from magpie; the ledger is asked last,
+// after the plan windows. Ten pages at 15s each would blow that budget. Cap
+// the whole ledger read so a slow account shows the rest of the card instead
+// of holding it until the host gives up.
+const LEDGER_BUDGET_MS = 12000
 
 // amountOf reads a ledger amount as the client does; null when it isn't one.
 function amountOf(v, clampNegative = false) {
@@ -902,9 +912,13 @@ function amountOf(v, clampNegative = false) {
 
 // ledgerBatches is the batches of every page, or null when the list
 // couldn't be read whole: a part of the ledger would tell a wrong share.
-async function ledgerBatches(site, access, userID) {
+async function ledgerBatches(site, access, userID, budgetMs = LEDGER_BUDGET_MS) {
   const out = []
+  const deadline = Date.now() + budgetMs
   for (let page = 1; page <= LEDGER_PAGES; page++) {
+    // No time left for another page: an unfinished ledger must not count as
+    // a whole one, so return null and leave the balance alone.
+    if (Date.now() >= deadline) return null
     const env = await accountCall(site, "/minimax-cloud/api/v1/credit/details", {
       access, userID, origin: site.agent,
       query: { ...CHECKIN_QUERY, page_number: String(page), page_size: String(LEDGER_PAGE), include_expired: "true" },
@@ -1036,8 +1050,17 @@ async function checkinOf(site, access, userID) {
 
 // ---- requests -----------------------------------------------------------------
 
+// RATE says a refusal is about request rate or permissions, not about the
+// account running out of credits. Checked first so "rate limit exceeded"
+// or "insufficient permissions" never turn into a false credit warning
+// (which would make magpie skip its back-off retry and tell the user to
+// top up). A bare "limit" or "insufficient" is far too wide for that.
+const RATE = /rate[ _-]?limit|too many requests|per[ _-]?minute|throttl|slow down|permission|forbidden|权限不足|无权/i
+
 // QUOTA says a refusal is about the account's credits or plan running out.
-const QUOTA = /insufficient|balance|credit|quota|exhaust|limit|余额|积分|额度|不足|用完|上限/i
+// Kept to credit-specific wording: a bare "limit" also matches "rate limit
+// exceeded", and a bare "insufficient" matches "insufficient permissions".
+const QUOTA = /insufficient[ _-]?(?:balance|credit|fund|quota)|usage[ _-]?limit|balance|credit|quota|exhaust|余额|积分|额度|不足|用完|上限/i
 
 // QUOTA_HINT turns a bare "insufficient balance" into something the user can
 // act on. MiniMax's own wording (e.g. "insufficient balance (1008)") says
@@ -1060,16 +1083,28 @@ async function answer(res, renewed) {
   headers.delete("content-length")
   headers.delete("content-encoding")
   let msg = text.trim()
+  let msgs = [msg]
   let v
   try { v = JSON.parse(text) } catch {}
-  msg = v?.error?.message ?? v?.message ?? v?.msg ?? v?.base_resp?.status_msg ?? msg
+  // Scan every message field, not just the first non-null one: the real
+  // credit wording can sit in base_resp.status_msg while error.message holds
+  // a generic "request failed". When JSON has no readable message at all,
+  // do not judge the whole body — an error.type of "rate_limit_error"
+  // carries "limit" and would be mistaken for credit exhaustion.
+  if (v && typeof v === "object") {
+    msgs = [v?.error?.message, v?.message, v?.msg, v?.base_resp?.status_msg]
+      .filter((s) => typeof s === "string" && s.trim())
+    msg = msgs[0] ?? ""
+  }
   // Only a refusal that is about credits/plan is a quota exhaustion: a
   // 429 for rate, or a 403 for something else, is the upstream's answer and
   // goes on as it came (with its own Retry-After, for instance). Judge the
-  // message, never the whole body: an error.type of "rate_limit_error"
+  // message fields, never the whole body: an error.type of "rate_limit_error"
   // would otherwise match "limit" and turn a plain rate limit into a
-  // false credit warning.
-  if (!QUOTA.test(msg)) return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  // false credit warning. RATE wins over QUOTA so "rate limit exceeded"
+  // stays a rate limit even though it contains "limit".
+  const creditRefusal = msgs.some((s) => QUOTA.test(s)) && !msgs.some((s) => RATE.test(s))
+  if (!creditRefusal) return new Response(text, { status: res.status, statusText: res.statusText, headers })
   // An already-shaped 429 from the upstream stays a 429; a 402/403 becomes
   // one so magpie can rest this account and take another. Both carry the
   // hint so the user learns why and what to do, not just a bare number.

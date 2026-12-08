@@ -270,3 +270,20 @@ test("a site without the membership API shows its credits and no plan", async ()
   f.route("POST /matrix/api/v1/commerce/get_membership_info", () => new Response("no", { status: 500 }))
   expect((await hooks.auth.usage(async () => auth)).error).toBe("membership: HTTP 500")
 })
+
+test("a ledger that runs over its budget stops early and is not counted as whole", async () => {
+  f = fakeMiniMax()
+  let pages = 0
+  f.route("GET /minimax-cloud/api/v1/credit/details", async (r) => {
+    pages++
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const n = Number(r.query.get("page_number"))
+    return json({ statusInfo: { code: 0 }, details: [batch(2, "50", "10", "40", Date.now() + 30 * day)], total_count: 1000 })
+  })
+  const site = _internal.SITES["minimax-code"]
+  const start = Date.now()
+  const b = await _internal.ledgerBatches(site, "tok", "u-42", 40)
+  expect(b).toBeNull()
+  expect(pages).toBeLessThan(10) // stopped on budget, not after all pages
+  expect(Date.now() - start).toBeLessThan(500)
+})
