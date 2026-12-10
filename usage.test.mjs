@@ -104,6 +104,24 @@ function account(f, { plan = false } = {}) {
   ], base_resp: { status_code: 0 } }))
 }
 
+test("the credits ledger starts with the plan reads, not after them", async () => {
+  f = fakeMiniMax()
+  account(f, { plan: true })
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+  let ledgerStart = 0
+  let planEnd = 0
+  f.route("GET /backend/account/token_plan/remains_percent", async () => { await wait(120); planEnd = Date.now(); return json(consoleReply) })
+  f.route("GET /v1/api/openplatform/charge/combo/cycle_audio_resource_package", () => json({ base_resp: { status_code: 1033 } }))
+  f.route("GET /backend/account/reset_card/list", () => json({ cards: [], total: 0, base_resp: { status_code: 0 } }))
+  f.route("GET /minimax-cloud/api/v1/credit/details", async () => { ledgerStart = Date.now(); await wait(120); return json({ statusInfo: { code: 0 }, details: [], total_count: 0 }) })
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const start = Date.now()
+  await hooks.auth.usage(async () => auth)
+  expect(ledgerStart).toBeGreaterThan(0)
+  expect(ledgerStart).toBeLessThan(planEnd) // before the fix the ledger began only here
+  expect(Date.now() - start).toBeLessThan(400)
+})
+
 test("a plan reads the console's windows and title, and goes on without them", async () => {
   f = fakeMiniMax()
   account(f, { plan: true })

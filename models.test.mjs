@@ -25,7 +25,7 @@ test("the config declares MiniMax Code's chat models on the Anthropic API, plus 
   const p = cfg.provider["minimax-code"]
   expect(p.npm).toBe("@ai-sdk/anthropic")
   expect(p.api).toBe(_internal.SITES["minimax-code"].llm + "/mavis/api/v1/llm/v1")
-  const chat = ["MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M3", "MiniMax-M3.1-Flash-Preview"]
+  const chat = ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M3", "MiniMax-M3.1-Flash-Preview"]
   const media = ["MiniMax-H3", "MiniMax-H3-Max", "MiniMax-Hailuo-2.3", "MiniMax-Image"]
   expect(Object.keys(p.models).sort()).toEqual([...chat, ...media].sort())
   expect(p.models["MiniMax-Image"].modalities).toEqual({ input: ["text", "image"], output: ["image"] })
@@ -35,6 +35,9 @@ test("the config declares MiniMax Code's chat models on the Anthropic API, plus 
   expect(p.models["MiniMax-M3"].variants).toEqual({ none: { thinking: { type: "disabled" } }, high: { thinking: { type: "adaptive" } } })
   expect(Object.keys(p.models["MiniMax-M3.1-Flash-Preview"].variants)).toEqual(["low", "medium", "high", "xhigh", "max"])
   expect(p.models["MiniMax-M3.1-Flash-Preview"].variants.xhigh).toEqual({ thinking: { type: "adaptive" }, effort: "xhigh" })
+  expect(Object.keys(p.models["MiniMax-M4"].variants)).toEqual(["low", "medium", "high", "xhigh", "max"])
+  expect(p.models["MiniMax-M3.1-Flash"].limit).toEqual({ context: 1048576, output: 524288 })
+  expect(p.models["MiniMax-M4"].limit).toEqual({ context: 1048536, output: 262144 })
   expect(p.models["MiniMax-M3"].modalities.input).toEqual(["text", "image"])
   expect(p.models["MiniMax-M2.7"].modalities.input).toEqual(["text"])
   expect(p.models["MiniMax-M3"].limit).toEqual({ context: 1048576, output: 524288 })
@@ -124,8 +127,38 @@ test("a list refused with the account is asked again without it", async () => {
   expect(f.seen.length).toBe(2)
 })
 
+test("an upstream that answers with an empty catalogue is marked as a fallback", async () => {
+  for (const body of [{ providers: [] }, { providers: [{ providerId: "minimax", config: { models: {} } }] }]) {
+    f = fakeMiniMax()
+    f.route("GET /mavis/api/v1/models", () => json(body))
+    const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+    const p = await given(hooks)
+    const ms = await hooks.provider.models(p, { auth })
+    expect(ms[Symbol.for("magpie.fellBack")]).toBe(true)
+    expect(Object.keys(ms)).toEqual(Object.keys(p.models))
+    f.close()
+    f = null
+  }
+})
+
+test("the upstream whitelist decides which chat models are exposed", async () => {
+  f = fakeMiniMax()
+  f.route("GET /mavis/api/v1/models", () => json({ providers: [{ providerId: "minimax", config: {
+    model_order: ["MiniMax-M4", "MiniMax-M3"],
+    whitelist: ["MiniMax-M4"],
+    models: {
+      "MiniMax-M4": { name: "M4", limit: { context: 1000000, output: 128000 }, modalities: { input: ["text"] }, reasoning: true },
+      "MiniMax-M3": { name: "M3", limit: { context: 512000, output: 128000 }, modalities: { input: ["text"] }, reasoning: true },
+    },
+  } }] }))
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const ms = await hooks.provider.models(await given(hooks), { auth })
+  expect(Object.keys(ms)).not.toContain("MiniMax-M3")
+  expect(Object.keys(ms)).toContain("MiniMax-M4")
+})
+
 test("when the list can't be had, the built-in one is given back as it came", async () => {
-  for (const reply of [() => json({ error: "down" }, 500), () => new Response("not json"), () => json({ providers: [] })]) {
+  for (const reply of [() => json({ error: "down" }, 500), () => new Response("not json")]) {
     f = fakeMiniMax()
     f.route("GET /mavis/api/v1/models", reply)
     const hooks = await MiniMaxCodeAuthPlugin({ client: {} })

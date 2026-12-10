@@ -11,12 +11,29 @@
 // claimed with the same token, on the minimax-cloud endpoints.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import { compactToolsOn, createConnectorTools } from "./connector-tools.mjs"
 import { createWebTools } from "./web-tools.mjs"
 import { mediaConfigModels, withMediaModels, createSearchHook, handleMediaFetch } from "./native.mjs"
 import { offPeakWindow } from "./src/activity.mjs"
+
+// Accounts are short-lived OAuth sign-ins: magpie schedules auth.refresh
+// only for an oauth-shaped record (skill §1 #5, 2026-12-10 live test).
+// Read `key` too for accounts another host wrote that way, but every write
+// here keeps `access` + type oauth so renewal stays alive and the account
+// can be signed out by the host. `key` in memory is just a convenience.
+const keyOf = (a) => (a?.access && a?.key !== a.access ? a.access : a?.key ?? a?.access)
+const usable = (a) => Boolean(a && keyOf(a) && (a.type === "api" || a.type === "oauth" || !a.type))
+const inMemory = (a) => (a ? { ...a, key: keyOf(a), access: keyOf(a) } : a)
+const storedShape = (a) => {
+  if (!a) return a
+  const access = keyOf(a)
+  const { key, ...rest } = a
+  const type = a.type === "api" && !a.refresh ? "api" : "oauth"
+  return { ...rest, access, type }
+}
 
 const CLIENT_ID = "mcode-public"
 const SCOPE = "agent.default"
@@ -41,6 +58,7 @@ const SITES = {
     region: "cn",
     lang: "zh",
     account: "https://account.minimax.cn", // OAuth
+    deviceUrl: "https://account.minimax.cn/device", // shown while the device code is still being fetched
     llm: "https://agent.minimax.cn", // chats and the model list
     agent: "https://agent.minimaxi.com", // the account and its membership
     agentFallback: "https://agent.minimax.cn", // the same account API, when agent.minimaxi.com can't be reached
@@ -52,6 +70,7 @@ const SITES = {
     region: "en",
     lang: "en",
     account: "https://account.minimax.io",
+    deviceUrl: "https://account.minimax.io/device",
     llm: "https://agent.minimax.io",
     agent: "https://agent.minimax.io",
     platform: "https://platform.minimax.io",
@@ -174,8 +193,11 @@ function limits(id, context, output) {
 // thinking: "switchable" (on or off), "forced_on" (always on, at an effort)
 // inputs: what its modalities.input says the model takes (#985)
 const MODELS = [
-  { id: "MiniMax-M3.1-Flash-Preview", name: "M3.1-Flash-Preview", context: 1048576, output: 524288, inputs: ["text", "image", "video"], thinking: "forced_on", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "MiniMax-M4", name: "MiniMax-M4", context: 1048536, output: 262144, inputs: ["text", "image", "video"], thinking: "forced_on", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "MiniMax-M3.1-Flash", name: "MiniMax-M3.1-Flash", context: 1048576, output: 524288, inputs: ["text", "image", "video"], thinking: "forced_on", efforts: ["low", "medium", "high", "xhigh", "max"] },
   { id: "MiniMax-M3", name: "MiniMax-M3", context: 1048576, output: 524288, inputs: ["text", "image", "video"], thinking: "switchable", efforts: [] },
+  // Still answered by the endpoint after the live catalogue dropped them.
+  { id: "MiniMax-M3.1-Flash-Preview", name: "M3.1-Flash-Preview", context: 1048576, output: 524288, inputs: ["text", "image", "video"], thinking: "forced_on", efforts: ["low", "medium", "high", "xhigh", "max"] },
   { id: "MiniMax-M2.7", name: "MiniMax-M2.7", context: 200000, output: 128000, inputs: ["text"], thinking: "on", efforts: [] },
   { id: "MiniMax-M2.7-highspeed", name: "MiniMax-M2.7-highspeed", context: 200000, output: 128000, inputs: ["text"], thinking: "on", efforts: [] },
 ]
@@ -264,7 +286,9 @@ function parseModels(body) {
   const ms = obj(obj(p?.config)?.models)
   if (!ms) return []
   const order = Array.isArray(p.config.model_order) ? p.config.model_order.filter((id) => ms[id]) : []
+  const whitelist = Array.isArray(p.config.whitelist) && p.config.whitelist.length ? p.config.whitelist : undefined
   const ids = [...order, ...Object.keys(ms).filter((id) => !order.includes(id))]
+    .filter((id) => !whitelist || whitelist.includes(id))
   const out = []
   for (const id of ids) {
     const d = obj(ms[id])
@@ -292,6 +316,11 @@ function parseModels(body) {
   }
   return out
 }
+
+// An upstream that answered but yielded no models is a failed catalogue, not
+// a real empty list: mark the fallback so the host does not cache the static
+// snapshot as this account's live list (contract §P4.1).
+const fellBack = (models) => Object.assign({}, models, { [Symbol.for("magpie.fellBack")]: true })
 
 // liveModels asks MiniMax Code's model config, as mcode does at start: the
 // signed-in account's first, then, when that is refused, no one's.
@@ -1174,13 +1203,49 @@ const QUOTA_HINT = "每日签到可领积分、23:00–09:00 闲时订阅额度�
 // 分成 failCredit（立即透传）和 failRate（指数退避重试）。「余额不足」同时
 // 命中 creditWords 和 brokeWords，让网关 fail-fast，不再空转 30–50 秒。
 
+// A 200 carrying a JSON refusal is still a refusal. MiniMax puts the code in
+// base_resp.status_code and the readable reason in any of several message
+// fields; a Chat response with type:"message" or a null error is success.
+function businessRefusal(text) {
+  let v
+  try { v = JSON.parse(text) } catch { return undefined }
+  if (!v || typeof v !== "object") return undefined
+  const msgs = [v?.error?.message, v?.message, v?.msg, v?.base_resp?.status_msg]
+    .filter((s) => typeof s === "string" && s.trim())
+  const code = Number(v?.base_resp?.status_code)
+  const badCode = Number.isFinite(code) && code !== 0
+  const badError = v?.error && typeof v.error === "object" && (str(v.error, "message") || str(v.error, "type"))
+  if (!badCode && !badError && v?.type !== "error") return undefined
+  return { msgs }
+}
+
 // answer is the upstream's answer as magpie reads it: a refusal for running
 // out of credits a 429 (so another account can take over), the sign-in
 // noted as kept, or renewed when this request refreshed it.
 async function answer(res, renewed) {
   const headers = new Headers(res.headers)
   headers.set("X-Magpie-Sign-In", renewed && res.ok ? "renewed" : "kept")
-  if (res.status !== 402 && res.status !== 403 && res.status !== 429) return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+  if (res.status !== 402 && res.status !== 403 && res.status !== 429) {
+    // A refusal can arrive as HTTP 200 with a JSON business envelope (A1:
+    // "provider test" would fake a ✓ and the agent would read the error as
+    // an answer). Normalize it before the host sees it, even when the caller
+    // asked for a stream: the body tells us which it really is. SSE is
+    // passed through untouched, without buffering a single byte.
+    if (res.ok && /application\/json/i.test(headers.get("content-type") ?? "")) {
+      const text = await res.text()
+      headers.delete("content-length")
+      headers.delete("content-encoding")
+      const refused = businessRefusal(text)
+      if (refused) {
+        const credit = refused.msgs.some((s) => QUOTA.test(s)) && !refused.msgs.some((s) => RATE.test(s))
+        headers.set("content-type", "application/json")
+        if (credit) return new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached: " + refused.msgs[0] + " · " + QUOTA_HINT } }), { status: 429, statusText: "Too Many Requests", headers })
+        return new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: refused.msgs[0] || "upstream refused the request" } }), { status: 400, statusText: "Bad Request", headers })
+      }
+      return new Response(text, { status: res.status, statusText: res.statusText, headers })
+    }
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+  }
   const text = await res.text()
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -1268,11 +1333,11 @@ function renew(site, a, save, client, accountID = site.id) {
   // the spend is shared (renewing) only once the lock is held: magpie's
   // own renewal, holding it, then never waits on one waiting for it
   return inLock(client, accountID, async (stored) => {
-    if (stored?.type === "oauth" && stored.access && stored.refresh) {
+    if (usable(stored) && stored.refresh) {
       // through what this process renewed it to, a save of which may not
       // have reached the store yet
       const now = latest(site, stored)
-      if (now.refresh !== a.refresh) return { access: now.access, refresh: now.refresh, expires: now.expires }
+      if (now.refresh !== a.refresh) return { access: keyOf(now), refresh: now.refresh, expires: now.expires }
     }
     const done = renewed.get(key)
     if (done) return done.got
@@ -1290,7 +1355,7 @@ function spend(site, a, save, key) {
       forgetOld()
       const d = { got, at: Date.now() }
       renewed.set(key, d)
-      if ((await save({ ...a, ...got })) === false) d.unsaved = true
+      if ((await save(storedShape({ ...a, ...got }))) === false) d.unsaved = true
       return got
     })().finally(() => renewing.delete(key))
     renewing.set(key, r)
@@ -1345,7 +1410,7 @@ async function storedNewer(getAuth, ...spent) {
   for (const ms of [0, ..._internal.settleMs]) {
     if (ms) await sleep(ms)
     const now = await getAuth().catch(() => undefined)
-    if (now?.type === "oauth" && now.refresh && !spent.includes(now.refresh)) return now
+    if (usable(now) && now.refresh && !spent.includes(now.refresh)) return now
   }
 }
 
@@ -1378,12 +1443,12 @@ function accountSession(site, client, accountID = site.id) {
   // token isn't the one getAuth read: this call or another refreshed it.
   const fresh = async (getAuth, rejected, again = 0) => {
     const stored = await getAuth()
-    if (stored?.type !== "oauth" || !stored.access) throw new Error(`${site.name} isn't signed in`)
-    const a = latest(site, stored)
+    if (!usable(stored)) throw new Error(`${site.name} isn't signed in`)
+    const a = inMemory(latest(site, stored))
     const newer = a.access !== stored.access
     // a refresh whose save failed: saved now, the store still holding the
     // token it spent
-    if (newer && unsavedSince(site, stored) && (await save({ ...stored, ...a }))) {
+    if (newer && unsavedSince(site, stored) && (await save(storedShape({ ...stored, ...a })))) {
       for (let b = stored, i = 0; i < 16 && b.refresh; i++) {
         const done = renewed.get(site.id + "\n" + b.refresh)
         if (!done) break
@@ -1424,6 +1489,20 @@ function accountSession(site, client, accountID = site.id) {
   return fresh
 }
 
+// A sign-in this plugin made is backed up by the plugin itself: magpie's
+// in-memory account store can lose keys on a restart, and a key the host
+// forgot is a key the user cannot get back from MiniMax. One file per uid,
+// 0600, beside magpie's config but not inside it (skill B1/H3).
+async function backupSignIn(site, record) {
+  const dir = join(homedir(), ".cache", "magpie")
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const uid = String(record.uid || "account").replace(/[^A-Za-z0-9._-]/g, "_")
+  const file = join(dir, `${site.id}-auth-${uid}.json`)
+  await writeFile(file, JSON.stringify({ ...storedShape(record), backedUpAt: new Date().toISOString() }, null, 2), { mode: 0o600 })
+  await chmod(file, 0o600)
+  return file
+}
+
 function makePlugin(site) {
   return async ({ client, magpie } = {}) => {
     const fresh = accountSession(site, client)
@@ -1455,11 +1534,11 @@ function makePlugin(site) {
         id: site.id,
         // MiniMax Code's live list, when it answers; else the list above
         async models(provider, { auth }) {
-          if (auth?.type !== "oauth" || !auth.access) return provider.models
+          if (!usable(auth)) return provider.models
           try {
             const { a } = await fresh(async () => auth)
             const ms = await liveModels(site, a.access)
-            if (!ms.length) return provider.models
+            if (!ms.length) return fellBack(provider.models)
             return withMediaModels(Object.fromEntries(ms.map((m) => [m.id, modelOf(site, provider, m, host)])), site, provider)
           } catch (e) {
             if (e instanceof SignInExpired) throw e
@@ -1476,13 +1555,14 @@ function makePlugin(site) {
         refreshLead: LEAD_MS,
         rotating: true,
         async refresh(auth) {
-          if (auth?.type !== "oauth" || !auth.access || !auth.refresh) return undefined
-          const a = latest(site, auth)
+          if (!usable(auth) || !auth.refresh) return undefined
+          const a = inMemory(latest(site, auth))
           // renewed here already, the store not yet saying so
-          if (a.access !== auth.access && Date.now() < a.expires - LEAD_MS) return { access: a.access, refresh: a.refresh, expires: a.expires }
+          if (keyOf(a) !== keyOf(auth) && Date.now() < a.expires - LEAD_MS) return storedShape(a)
           try {
-            // magpie saves what this gives
-            return await renew(site, a, async () => true)
+            // magpie saves what this gives, in the oauth shape its
+            // renewal scheduler reads
+            return storedShape(await renew(site, a, async () => true))
           } catch (e) {
             if (signedOut(e)) throw new SignInExpired(site)
             throw e
@@ -1490,7 +1570,7 @@ function makePlugin(site) {
         },
         async loader(getAuth) {
           const auth = await getAuth()
-          if (auth?.type !== "oauth") return {}
+          if (!usable(auth)) return {}
           return {
             baseURL: api(site),
             apiKey: PLACEHOLDER_KEY,
@@ -1509,12 +1589,23 @@ function makePlugin(site) {
                 headers.set("X-Mavis-Timezone-Offset", String(new Date().getTimezoneOffset() * -60))
                 if (!headers.get("X-Mavis-Session-Id")) headers.set("X-Mavis-Session-Id", session)
                 if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
-                // MiniMax answers a chat it is asked to compress as one gzip
+                // MiniMax answers a stream it is asked to compress as one gzip
                 // member, flushed when the answer is done: the events of a
                 // streamed answer all arrive at once, and the first token
                 // waits for the last. Asked uncompressed, it sends the
-                // events as they come.
-                headers.set("accept-encoding", "identity")
+                // events as they come. A non-streamed JSON answer has no
+                // such problem; letting it compress saves ~6x on text and
+                // far more on long tool results.
+                const stream = /text\/event-stream/i.test(headers.get("accept") ?? "") || (() => {
+                  try {
+                    const raw = typeof body === "string" ? body
+                      : body instanceof Uint8Array ? new TextDecoder().decode(body)
+                      : undefined
+                    return raw ? JSON.parse(raw)?.stream === true : false
+                  } catch { return false }
+                })()
+                if (stream) headers.set("accept-encoding", "identity")
+                else headers.delete("accept-encoding")
                 const send = () => siteFetch(site, url, { ...init, method: init?.method ?? req?.method ?? "POST", headers, body }, "chat")
                 return send().then((r) => withStreamWatchdog(r))
               }
@@ -1571,7 +1662,7 @@ function makePlugin(site) {
           const signal = opts?.signal
           if (signal?.aborted) return { error: "cancelled", signIn: "kept" }
           const auth = await getAuth()
-          if (auth?.type !== "oauth" || !auth.access) return { error: "not signed in" }
+          if (!usable(auth)) return { error: "not signed in" }
           let a, did
           try {
             ;({ a, renewed: did } = await raceCancel(fresh(getAuth), signal))
@@ -1581,14 +1672,19 @@ function makePlugin(site) {
           }
           try {
             const who = a.realUserID ? { realUserID: a.realUserID, email: a.email, name: a.name } : await identity(site, a.access, signal)
+            // The ledger depends only on the identity, not on membership or
+            // the plan windows: start it now and collect it with the rest,
+            // so a slow ledger is not another serial leg of the card read.
+            const ledger = ledgerBatches(site, a.access, who.realUserID, LEDGER_BUDGET_MS, signal).catch(() => undefined)
             const m = await membership(site, a.access, who.realUserID, signal)
             let windows = []
             let error
             let title
             let cards = []
+            let batches
             if (m.hasTokenPlan && m.opGroupId) {
               // asked together: a stalled title costs its 5 seconds at most, not 5 more after the windows
-              ;[windows, title, cards] = await Promise.all([
+              ;[windows, title, cards, batches] = await Promise.all([
                 planQuota(site, a.access, m.opGroupId, signal).catch((e) => {
                   error = e?.message ?? String(e)
                   return []
@@ -1596,17 +1692,15 @@ function makePlugin(site) {
                 planTitle(site, a.access, m.opGroupId, signal),
                 // the reset cards; none shown when they can't be read
                 resetCards(site, a.access, m.opGroupId, Date.now(), signal).catch(() => []),
+                ledger,
               ])
-            }
+            } else batches = await ledger
             const resets = resetsOf(cards)
             // the credits as a share of what the live batches granted
             // (#393); beside an M Plan they are its fallback, aside. A
             // ledger that can't be read leaves the balance alone.
-            try {
-              const b = await ledgerBatches(site, a.access, who.realUserID, LEDGER_BUDGET_MS, signal)
-              const cw = b && creditsWindow(b)
-              if (cw) windows = [...windows, m.hasTokenPlan ? { ...cw, aside: true } : cw]
-            } catch {}
+            const cw = batches && creditsWindow(batches)
+            if (cw) windows = [...windows, m.hasTokenPlan ? { ...cw, aside: true } : cw]
             // The off-peak double-quota activity (23:00–09:00 UTC+8) is a
             // client-side rule with no claim API. Show subscribers an aside
             // line with the current status and the next change-over; it
@@ -1632,7 +1726,7 @@ function makePlugin(site) {
         async action(getAuth, provider, { id } = {}) {
           if (id !== RESET_ACTION.id) throw new Error(`${site.name}'s card has no action ${JSON.stringify(String(id))}`)
           const auth = await getAuth()
-          if (auth?.type !== "oauth" || !auth.access) throw new Error("not signed in")
+          if (!usable(auth) || !auth.refresh) throw new Error("not signed in")
           const { a } = await fresh(getAuth)
           const who = a.realUserID ? { realUserID: a.realUserID } : await identity(site, a.access)
           const m = await membership(site, a.access, who.realUserID)
@@ -1644,7 +1738,7 @@ function makePlugin(site) {
         // outcome lands on the account's Usage card.
         async checkin(getAuth) {
           const auth = await getAuth()
-          if (auth?.type !== "oauth" || !auth.access) return { outcome: "failed", message: "not signed in" }
+          if (!usable(auth) || !auth.refresh) return { outcome: "failed", message: "not signed in" }
           let a
           try {
             ;({ a } = await fresh(getAuth))
@@ -1674,35 +1768,58 @@ function makePlugin(site) {
             type: "oauth",
             label: `${site.name} account`,
             async authorize() {
-              const d = await startDevice(site)
-              return {
-                url: d.url,
-                instructions: `Sign in to ${site.name} in the browser and confirm the code ${d.userCode}; this finishes by itself.`,
-                method: "auto",
-                async callback() {
+              // Skill §1 #4: authorize must answer at once. The device-code
+              // request is started but never waited on past a 150ms budget;
+              // if it is slow, the browser opens the site's device page and
+              // callback() waits for the code and does the polling.
+              const pending = startDevice(site)
+              const quick = await Promise.race([pending, sleep(150).then(() => null)])
+              const finish = async () => {
+                try {
+                  const d = await pending
+                  const t = await pollDevice(site, d)
+                  let who = {}
                   try {
-                    const t = await pollDevice(site, d)
-                    let who = {}
-                    try {
-                      who = await identity(site, t.access)
-                    } catch {}
-                    const uid = who.realUserID ?? t.accountID ?? t.subject ?? ""
-                    return {
-                      type: "success",
-                      access: t.access,
-                      refresh: t.refresh,
-                      expires: t.expires,
-                      accountId: who.email || who.name || uid || site.name,
-                      uid,
-                      ...(who.realUserID ? { realUserID: who.realUserID } : {}),
-                      ...(who.email ? { email: who.email } : {}),
-                      ...(who.name ? { name: who.name } : {}),
-                    }
-                  } catch (e) {
-                    return { type: "failed", error: `${site.name} sign-in: ${e?.message ?? e}` }
+                    who = await identity(site, t.access)
+                  } catch {}
+                  const uid = who.realUserID ?? t.accountID ?? t.subject ?? ""
+                  const record = {
+                    access: t.access,
+                    refresh: t.refresh,
+                    expires: t.expires,
+                    accountId: who.email || who.name || uid || site.name,
+                    uid,
+                    ...(who.realUserID ? { realUserID: who.realUserID } : {}),
+                    ...(who.email ? { email: who.email } : {}),
+                    ...(who.name ? { name: who.name } : {}),
                   }
-                },
+                  try {
+                    await backupSignIn(site, record)
+                  } catch (e) {
+                    // A full disk must not turn a usable sign-in into a
+                    // failed one; the account is in magpie's store either way.
+                    try { await client?.app?.log?.({ body: { service: site.id, level: "warn", message: "could not back up the new sign-in: " + (e?.message ?? e) } }) } catch {}
+                  }
+                  // OAuth-shaped record, type last so recordOf cannot
+                  // overwrite it: magpie renews only an oauth sign-in.
+                  return { ...record, type: "success" }
+                } catch (e) {
+                  return { type: "failed", error: `${site.name} sign-in: ${e?.message ?? e}` }
+                }
               }
+              return quick
+                ? {
+                    url: quick.url,
+                    instructions: `Sign in to ${site.name} in the browser and confirm the code ${quick.userCode}; this finishes by itself.`,
+                    method: "auto",
+                    callback: finish,
+                  }
+                : {
+                    url: site.deviceUrl,
+                    instructions: `Open ${site.name}'s device page and approve the sign-in request; the code appears there and this finishes by itself.`,
+                    method: "auto",
+                    callback: finish,
+                  }
             },
           },
         ],

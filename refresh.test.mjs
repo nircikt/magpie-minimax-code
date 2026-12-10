@@ -41,7 +41,7 @@ test("a cancelled usage card ends at once and leaves the shared refresh alive", 
   // the renewal in flight finishes on its own and is saved
   await Bun.sleep(1600)
   expect(refreshDone).toBe(true)
-  expect(s.saves[0]?.body).toMatchObject({ access: "new", refresh: "r2" })
+  expect(s.saves[0]?.body).toMatchObject({ access: "new", refresh: "r2", type: "oauth" })
 })
 
 test("a token about to end is refreshed first and saved", async () => {

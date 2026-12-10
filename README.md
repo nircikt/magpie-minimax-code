@@ -15,6 +15,9 @@
 
 **设备码登录**
 - 使用 MiniMax Code 自身的 OAuth 设备流程（PKCE S256，客户端 `mcode-public`）：magpie 打开授权页并显示验证码，登录自动完成。
+- `authorize()` 有 150ms 硬预算：设备码服务端慢或不可达时登录界面仍立即打开，等待放到 `callback()`，不会把 UI 挂住。
+- 登录记录保持 `oauth` 形状（`access` + `refresh`），magpie 的定时续期因此照常工作；读取也兼容其它宿主写出的 `key` 形状。
+- 登录成功后插件在自己名下的 `~/.cache/magpie/` 留一份 0600 备份（Unix 精确，Windows 尽力），magpie 侧凭据丢失时可找回。
 - 不读写 MiniMax Code 本地登录目录（~/.minimax），两边登录互不干扰。
 - 每个账号独立保存，可同时登录多个账号并在它们之间切换。
 
@@ -40,8 +43,8 @@
 - 纯客户端时段计算，不发网络请求；只对订阅用户显示，免费用户不显示。
 
 **模型**
-- 内置 M3 / M3.1-Flash / M2.7 等模型，并读取账号的实时模型目录。
-- 修正官方配置偏保守的上下文上限（例如 M3 系列实际接受 1,048,576 输入 token），避免过早压缩历史。
+- 内置 M4 / M3.1-Flash / M3 / M2.7 等模型，并读取账号的实时模型目录；上游明确给出白名单时按白名单展示，空目录或读取失败会标记为回退而不是伪装成实时结果。
+- 修正官方配置偏保守的上下文上限（例如 M4 和 M3 系列实际接受 1,048,576 输入 token），避免过早压缩历史。
 - 推理档位、多模态输入、变体按模型能力声明。
 
 **原生工具**
@@ -53,7 +56,9 @@
 **健壮性**
 - 中国站账号 API 双主机：主站无 HTTP 应答（TLS 证书链失败、拒连、重置）时才回退到备用主机一次；401、其它状态、业务错误、重定向、超时都不重试。
 - 跨站 307 检测：国际站从中国大陆访问被重定向到中国站时直接报错并提示设置代理，不跨站使用 token。
-- 聊天强制 `accept-encoding: identity`，避免 gzip 单块尾部 flush 导致流式首 token 等到结束。
+- 流式聊天强制 `accept-encoding: identity`，避免 gzip 单块尾部 flush 导致首 token 等到结束；非流式请求允许 gzip，大 JSON 回复可少传约 800 倍字节。
+- HTTP 200 的 JSON 业务信封（`base_resp.status_code`、`message`、`type:"error"` 等）按真实业务结果归一化：余额不足转 429 并带引导，其它业务拒绝转 400，成功消息保持 200。
+- 工具 `list_tools` 的 JSON Schema 显式声明 `required: []`，通过宿主和第三方校验器的严格模式。
 - 额度耗尽（402/403/429 且命中额度文案）归一化为 429，便于 magpie 切换到其它账号；提示里附带可操作的引导（每日签到、闲时时段、可换用的模型），并让网关按「余额不足」立即放行而不空转重试。
 - 严格区分额度耗尽与限流/权限拒绝：`rate limit`、`insufficient permissions` 等按原样透传并保留网关退避重试，只有真正的余额/额度文案才触发切账号与引导。
 - 扫描响应里全部错误信息字段定位额度文案，避免被通用错误文案掩盖；无可读信息时不猜测成额度不足。
@@ -84,6 +89,15 @@ magpie plugin add github:nircikt/magpie-minimax-code
 ```sh
 magpie plugin options magpie-minimax-code '{"compactTools": true}'
 ```
+
+## 发布前自检
+
+```sh
+bun test
+node scripts/check.mjs
+```
+
+`scripts/check.mjs` 检查 manifest、图标、工厂与钩子、静态模型、工具 JSON Schema，以及源码里是否混入本机路径或凭据字面量；发布包 `files` 已包含该脚本。
 
 ## 说明
 

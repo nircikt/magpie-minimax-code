@@ -314,6 +314,7 @@ export function createConnectorTools(request, options = {}) {
         account: accountArg,
         keyword: { type: "string", description: "optional filter on tool names and descriptions" },
       },
+      required: [],
       additionalProperties: false,
     },
     async execute(args, callCtx) {

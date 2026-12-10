@@ -131,6 +131,46 @@ test("the credit wording is found beyond a generic error.message", async () => {
   expect(e.message).toContain("账号余额不足")
 })
 
+test("only streamed chat asks for identity; a plain answer may be compressed", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ type: "message", content: [] }))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(f.seen.at(-1).headers.get("accept-encoding")).not.toBe("identity")
+  await opts.fetch(opts.baseURL + "/messages", { method: "POST", body: JSON.stringify({ ...JSON.parse(body), stream: true }) })
+  expect(f.seen.at(-1).headers.get("accept-encoding")).toBe("identity")
+  await opts.fetch(opts.baseURL + "/messages", { method: "POST", headers: { accept: "text/event-stream" }, body })
+  expect(f.seen.at(-1).headers.get("accept-encoding")).toBe("identity")
+})
+
+test("a JSON business refusal hidden behind HTTP 200 is not mistaken for an answer", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ base_resp: { status_code: 1008, status_msg: "insufficient balance" }, error: { message: "request failed" } }))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body: JSON.stringify({ ...JSON.parse(body), stream: true }) })
+  expect(res.status).toBe(429)
+  expect((await res.json()).error.message).toContain("账号余额不足")
+  expect(res.headers.get("X-Magpie-Sign-In")).toBe("kept")
+})
+
+test("a non-credit JSON refusal behind HTTP 200 becomes a 400", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ base_resp: { status_code: 1004, status_msg: "bad model" } }))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(400)
+  expect((await res.json()).error.message).toBe("bad model")
+})
+
+test("an HTTP 200 with a business success code is still a success", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ base_resp: { status_code: 0 }, type: "message", content: [] }))
+  const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(200)
+  expect((await res.json()).type).toBe("message")
+})
+
 test("other refusals go on as they came, the account kept", async () => {
   f = fakeMiniMax()
   f.route("POST /mavis/api/v1/llm/v1/messages", () => json({ type: "error", error: { type: "invalid_request_error", message: "bad model" } }, 400))

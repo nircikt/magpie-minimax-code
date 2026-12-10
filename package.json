@@ -1,17 +1,21 @@
 {
   "name": "magpie-minimax-code",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "MiniMax Code provider for magpie: device sign-in, credits and M Plan usage, daily check-in, off-peak activity, model catalog and native image/video/speech/web tools",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": { "./server": "./magpie.mjs", ".": "./opencode2.mjs" },
-  "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "magpie.mjs", "connector-tools.mjs", "native.mjs", "matrix-tools.json", "web-tools.mjs", "src/activity.mjs", "README.md"],
+  "files": ["index.mjs", "opencode.mjs", "opencode2.mjs", "magpie.mjs", "connector-tools.mjs", "native.mjs", "matrix-tools.json", "web-tools.mjs", "src/activity.mjs", "scripts/check.mjs", "README.md"],
   "keywords": ["magpie", "opencode", "opencode-plugin", "minimax", "mcode", "minimax-code"],
   "license": "MIT",
+  "engines": { "node": ">=20" },
   "repository": { "type": "git", "url": "git+https://github.com/nircikt/magpie-minimax-code.git" },
   "magpie": {
     "name": "MiniMax Code",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMDE4MjAiLz48cGF0aCBkPSJNMTQgNDhWMTZoMThjOSAwIDE0IDQgMTQgMTFzLTUgMTEtMTQgMTFoLTh2MTB6bTEwLTE5aDhjMyAwIDUtMSA1LTRzLTItNC01LTRoLTh6IiBmaWxsPSIjNmVlN2I3Ii8+PHBhdGggZD0iTTQyIDQ4VjMybDgtMnY0bC00IDF2MTN6IiBmaWxsPSIjMzhiZGY4Ii8+PC9zdmc+",
     "summary": { "en": "MiniMax Code: device sign-in, credits & M Plan, daily check-in, off-peak 2x activity, and media tools", "zh": "MiniMax Code：设备码登录、积分与 M Plan 用量、每日签到、闲时翻倍活动、图像/视频/语音/联网工具" },
-    "options": { "compactTools": false }
-  }
+    "options": { "compactTools": false },
+    "maxConcurrency": 1
+  },
+  "scripts": { "test": "bun test", "check": "node scripts/check.mjs" }
 }

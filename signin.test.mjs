@@ -2,12 +2,26 @@
 // the device code asked for as mcode asks (client mcode-public, PKCE S256),
 // polled until it is approved, the account named by MiniMax's own user info.
 import "./nonet.mjs"
-import { afterEach, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { MiniMaxCodeAuthPlugin, MiniMaxCodeGlobalAuthPlugin } from "./index.mjs"
 import { fakeMiniMax, json, jwtOf } from "./fake.mjs"
 
 let f
+let backupDir
+const oldProfile = process.env.USERPROFILE
+beforeAll(async () => {
+  backupDir = await mkdtemp(join(tmpdir(), "mmc-signin-"))
+  process.env.USERPROFILE = backupDir
+})
+afterAll(async () => {
+  if (oldProfile === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = oldProfile
+  await rm(backupDir, { recursive: true, force: true })
+})
 afterEach(() => f?.close())
 
 const userInfo = () => json({ statusInfo: { code: 0 }, data: { userInfo: { realUserID: "u-42", userEmail: "a@example.com", name: "Ann" } } })
@@ -33,6 +47,8 @@ test("the device flow signs in, the account named by its email", async () => {
   expect(a.instructions).toContain("ABCD-EFGH")
   const got = await a.callback()
   expect(got.type).toBe("success")
+  expect(got.access).toBeDefined()
+  expect(got.key).toBeUndefined()
   expect(got.refresh).toBe("r-1")
   expect(got.accountId).toBe("a@example.com")
   expect(got.uid).toBe("u-42")
@@ -69,6 +85,7 @@ test("MiniMax's own variant: no device code, the user code polled for, ends and 
   const got = await a.callback()
   expect(got.type).toBe("success")
   expect(got.access).toBe("plain-token")
+  expect(got.key).toBeUndefined()
   expect(got.accountId).toBe("MiniMax Code (Global)")
   for (const t of f.seen.filter((r) => r.path === "/oauth2/token")) {
     expect(t.form.user_code).toBe("U-CODE")
@@ -94,4 +111,37 @@ test("an error that isn't pending ends the sign-in", async () => {
   const got = await (await hooks.auth.methods[0].authorize()).callback()
   expect(got.type).toBe("failed")
   expect(got.error).toContain("invalid_client")
+})
+
+test("the plugin keeps its own 0600 copy of a successful sign-in", async () => {
+  f = fakeMiniMax()
+  f.route("POST /oauth2/device/code", () => json({ device_code: "d", user_code: "BCDE", verification_uri: "https://x/", expires_in: 60, interval: 0.01 }))
+  f.route("POST /oauth2/token", () => json({ access_token: "saved-token", refresh_token: "saved-refresh", token_type: "Bearer", expires_in: 3600 }))
+  f.route("GET /v1/api/user/info", userInfo)
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const got = await (await hooks.auth.methods[0].authorize()).callback()
+  expect(got.type).toBe("success")
+  const file = join(backupDir, ".cache", "magpie", "minimax-code-auth-u-42.json")
+  const saved = JSON.parse(await readFile(file, "utf8"))
+  expect(saved).toMatchObject({ type: "oauth", access: "saved-token", refresh: "saved-refresh" })
+  expect(saved.key).toBeUndefined()
+  // Windows has no POSIX 0600: chmod is best effort there, exact on Unix.
+  if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600)
+})
+
+test("authorize answers at once even when the device-code host is slow", async () => {
+  f = fakeMiniMax()
+  f.route("POST /oauth2/device/code", async () => {
+    await Bun.sleep(600)
+    return json({ device_code: "slow", user_code: "SLOW", verification_uri: "https://x/slow", expires_in: 60, interval: 0.01 })
+  })
+  f.route("POST /oauth2/token", () => json({ access_token: "slow-token", refresh_token: "slow-refresh", token_type: "Bearer", expires_in: 3600 }))
+  f.route("GET /v1/api/user/info", userInfo)
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const t0 = Date.now()
+  const a = await hooks.auth.methods[0].authorize()
+  expect(Date.now() - t0).toBeLessThan(300)
+  expect(a.url).toBe("https://account.minimax.cn/device")
+  const got = await a.callback()
+  expect(got).toMatchObject({ type: "success", access: "slow-token", refresh: "slow-refresh" })
 })
