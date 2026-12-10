@@ -4,10 +4,10 @@
 import "./nonet.mjs"
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { MiniMaxCodeAuthPlugin, MiniMaxCodeGlobalAuthPlugin } from "./index.mjs"
+import { MiniMaxCodeAuthPlugin, MiniMaxCodeGlobalAuthPlugin, _internal } from "./index.mjs"
 import { fakeMiniMax, json, jwtOf } from "./fake.mjs"
 
 let f
@@ -144,4 +144,30 @@ test("authorize answers at once even when the device-code host is slow", async (
   expect(a.url).toBe("https://account.minimax.cn/device")
   const got = await a.callback()
   expect(got).toMatchObject({ type: "success", access: "slow-token", refresh: "slow-refresh" })
+})
+
+test("the backup can be restored explicitly after the host lost the sign-in", async () => {
+  f = fakeMiniMax()
+  f.route("GET /v1/api/user/info", userInfo)
+  const cache = join(backupDir, "restore-cache", "magpie")
+  await mkdir(cache, { recursive: true })
+  await writeFile(join(cache, "minimax-code-auth-u-42.json"), JSON.stringify({
+    type: "oauth", access: "restored-token", refresh: "restored-refresh",
+    expires: Date.now() + 3600_000, accountId: "lost@example.com", uid: "u-42",
+  }))
+  _internal.setPaths({ cache })
+  try {
+    const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+    expect(hooks.auth.methods.length).toBe(2)
+    const a = await hooks.auth.methods[1].authorize()
+    expect(a.method).toBe("auto")
+    const got = await a.callback()
+    expect(got.type).toBe("success")
+    expect(got.access).toBe("restored-token")
+    expect(got.refresh).toBe("restored-refresh")
+    expect(got.uid).toBe("u-42")
+    expect(got.accountId).toBe("a@example.com")
+  } finally {
+    _internal.setPaths({})
+  }
 })

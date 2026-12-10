@@ -79,6 +79,7 @@ test("a bare upstream 429 keeps its status but gains an actionable hint", async 
   const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
   const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
   expect(res.status).toBe(429)
+  expect(res.headers.get("retry-after")).toBe("60")
   const e = (await res.json()).error
   expect(e.type).toBe("rate_limit_error")
   expect(e.message).toContain("insufficient balance (1008)")
@@ -149,6 +150,7 @@ test("a JSON business refusal hidden behind HTTP 200 is not mistaken for an answ
   const opts = await (await MiniMaxCodeAuthPlugin({ client: {} })).auth.loader(async () => auth)
   const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body: JSON.stringify({ ...JSON.parse(body), stream: true }) })
   expect(res.status).toBe(429)
+  expect(res.headers.get("retry-after")).toBe("60")
   expect((await res.json()).error.message).toContain("账号余额不足")
   expect(res.headers.get("X-Magpie-Sign-In")).toBe("kept")
 })

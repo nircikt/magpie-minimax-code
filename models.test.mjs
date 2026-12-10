@@ -6,7 +6,10 @@ import { MiniMaxCodeAuthPlugin, _internal } from "./index.mjs"
 import { fakeMiniMax, json } from "./fake.mjs"
 
 let f
-afterEach(() => f?.close())
+afterEach(() => {
+  f?.close()
+  _internal.setFetchImpl(undefined)
+})
 
 const auth = { type: "oauth", access: "tok", refresh: "r", expires: Date.now() + 3600_000 }
 
@@ -172,4 +175,23 @@ test("when the list can't be had, the built-in one is given back as it came", as
   const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
   const p = await given(hooks)
   expect(await hooks.provider.models(p, { auth: undefined })).toBe(p.models)
+})
+
+test("magpie's injected fetch carries the live list and dynamic models keep top-level toolcall", async () => {
+  const seen = []
+  const injected = async (url) => {
+    seen.push(String(url))
+    return json({
+      version: "7", ttlSeconds: 300,
+      providers: [{ providerId: "minimax", config: {
+        model_order: ["MiniMax-M3"],
+        models: { "MiniMax-M3": { name: "MiniMax-M3", limit: { context: 512000, output: 128000 }, modalities: { input: ["text"] }, reasoning: true } },
+      } }],
+    })
+  }
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} }, { fetch: injected })
+  const ms = await hooks.provider.models(await given(hooks), { auth })
+  expect(seen.length).toBe(1)
+  expect(ms["MiniMax-M3"].toolcall).toBe(true)
+  expect(ms["MiniMax-M3"].capabilities.toolcall).toBe(true)
 })

@@ -11,12 +11,12 @@
 // claimed with the same token, on the minimax-cloud endpoints.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises"
-import { homedir } from "node:os"
+import { chmod, mkdir, open, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { compactToolsOn, createConnectorTools } from "./connector-tools.mjs"
 import { createWebTools } from "./web-tools.mjs"
-import { mediaConfigModels, withMediaModels, createSearchHook, handleMediaFetch } from "./native.mjs"
+import { mediaConfigModels, setNativeFetch, withMediaModels, createSearchHook, handleMediaFetch } from "./native.mjs"
 import { offPeakWindow } from "./src/activity.mjs"
 
 // Accounts are short-lived OAuth sign-ins: magpie schedules auth.refresh
@@ -79,6 +79,22 @@ const SITES = {
 
 const api = (site) => site.llm + "/mavis/api/v1/llm/v1"
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// magpie 0.1.5560 injects its own fetch as the factory's second argument:
+// it owns the proxy and DNS policy, so every outbound request here uses it
+// when it is given. Tests and OpenCode fall back to the global fetch.
+let injectedFetch
+function setFetchImpl(fn) {
+  injectedFetch = typeof fn === "function" ? fn : undefined
+}
+const fetchOf = () => injectedFetch ?? globalThis.fetch
+
+// config/cache paths are resolved at call time: the host's HOME can change
+// between plugin loads in tests, and the self-owned backup must follow it.
+let pathsOverride = {}
+function setPaths(paths = {}) { pathsOverride = { ...paths } }
+const configDir = () => pathsOverride.config ?? join(homedir(), ".config", "magpie")
+const cacheDir = () => pathsOverride.cache ?? join(homedir(), ".cache", "magpie")
 const md5 = (s) => createHash("md5").update(s).digest("hex")
 const str = (o, k) => (typeof o?.[k] === "string" && o[k].trim() ? o[k].trim() : undefined)
 const pos = (o, k) => (typeof o?.[k] === "number" && Number.isFinite(o[k]) && o[k] > 0 ? o[k] : undefined)
@@ -124,7 +140,7 @@ async function siteFetch(site, url, init = {}, what = site.name) {
   let method = init.method ?? "GET"
   let body = init.body
   for (let hop = 0; ; hop++) {
-    const res = await fetch(at.toString(), { ...init, method, body, redirect: "manual" })
+    const res = await fetchOf()(at.toString(), { ...init, method, body, redirect: "manual" })
     const loc = REDIRECTS.has(res.status) ? res.headers.get("location") : null
     if (!loc) return res
     let next
@@ -263,6 +279,9 @@ function modelOf(site, provider, m, magpie) {
     status: "active",
     headers: {},
     options: {},
+    // written at both levels: magpie has read the top-level field for tools
+    // in some 0.1.5560 builds, capabilities.toolcall in others
+    toolcall: true,
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: limits(m.id, m.context, m.output),
     capabilities: {
@@ -1093,6 +1112,24 @@ async function checkinOf(site, access, userID) {
 // an error event and ends the stream. Bytes are otherwise passed through
 // untouched, and a client that breaks early cancels the upstream reader.
 const BODY_IDLE_MS = 45000
+// A 200 + SSE answer can still carry a MiniMax business refusal inside a
+// data frame. Left alone the host reads an empty answer and calls it a
+// success; turning it into an Anthropic error frame fails the request
+// honestly without buffering the stream.
+function sseRefusal(part) {
+  if (/\bevent:\s*error\b/.test(part)) return undefined
+  let data = ""
+  for (const line of String(part).split(/\r?\n/)) {
+    if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(5).trimStart()
+  }
+  if (!data.trim()) return undefined
+  return businessRefusal(data)
+}
+
+const sseErrorFrame = (message) => new TextEncoder().encode(
+  'event: error\ndata: {"type":"error","error":{"type":"upstream_business_error","message":' + JSON.stringify(String(message || "upstream refused the request")) + '}}\n\n'
+)
+
 function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
   if (!res.ok || !res.body || !/text\/event-stream/i.test(res.headers.get("content-type") ?? "")) return res
   const input = res.body.getReader()
@@ -1118,10 +1155,16 @@ function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
         const { done, value } = idleMs ? await Promise.race([input.read(), idleReject]) : await input.read()
         if (done) {
           clearTimeout(timer)
+          const last = sseRefusal(buf)
+          if (last) {
+            ctrl.enqueue(sseErrorFrame(last.msgs[0]))
+            try { await input.cancel() } catch {}
+            ctrl.close()
+            return
+          }
           ctrl.close()
           return
         }
-        ctrl.enqueue(value)
         // Renew on any real "data:" line visible in the bytes so far, not
         // only on a whole "\n\n"-closed event: a TCP/proxy chunk can split a
         // line (data: {"a":   /   1}\n\n) and the answer is still arriving.
@@ -1131,6 +1174,16 @@ function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
         if (/(?:^|\n)data:/.test(buf)) arm()
         const parts = buf.split(/\r?\n\r?\n/)
         buf = parts.pop() ?? ""
+        for (const part of parts) {
+          const refused = sseRefusal(part)
+          if (!refused) continue
+          clearTimeout(timer)
+          ctrl.enqueue(sseErrorFrame(refused.msgs[0]))
+          try { await input.cancel() } catch {}
+          ctrl.close()
+          return
+        }
+        ctrl.enqueue(value)
       } catch (e) {
         clearTimeout(timer)
         if (e?.bodyIdle) {
@@ -1219,6 +1272,14 @@ function businessRefusal(text) {
   return { msgs }
 }
 
+// A 429 the host can read must say when to come back: keep the upstream's
+// value when it sent one, otherwise give a conservative minute. Credit
+// refusals are not retried here, but the gateway still requires the header.
+function withRetryAfter(headers) {
+  if (!headers.has("Retry-After")) headers.set("Retry-After", "60")
+  return headers
+}
+
 // answer is the upstream's answer as magpie reads it: a refusal for running
 // out of credits a 429 (so another account can take over), the sign-in
 // noted as kept, or renewed when this request refreshed it.
@@ -1239,6 +1300,7 @@ async function answer(res, renewed) {
       if (refused) {
         const credit = refused.msgs.some((s) => QUOTA.test(s)) && !refused.msgs.some((s) => RATE.test(s))
         headers.set("content-type", "application/json")
+        withRetryAfter(headers)
         if (credit) return new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached: " + refused.msgs[0] + " · " + QUOTA_HINT } }), { status: 429, statusText: "Too Many Requests", headers })
         return new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: refused.msgs[0] || "upstream refused the request" } }), { status: 400, statusText: "Bad Request", headers })
       }
@@ -1276,6 +1338,7 @@ async function answer(res, renewed) {
   // one so magpie can rest this account and take another. Both carry the
   // hint so the user learns why and what to do, not just a bare number.
   headers.set("content-type", "application/json")
+  withRetryAfter(headers)
   return new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached: " + msg + " · " + QUOTA_HINT } }), { status: 429, statusText: "Too Many Requests", headers })
 }
 
@@ -1333,7 +1396,10 @@ function renew(site, a, save, client, accountID = site.id) {
   // the spend is shared (renewing) only once the lock is held: magpie's
   // own renewal, holding it, then never waits on one waiting for it
   return inLock(client, accountID, async (stored) => {
-    if (usable(stored) && stored.refresh) {
+    // a sign-in of another account with the same provider id is not this
+    // one's newer token, even if it happens to be in the same store
+    const same = stored?.accountId === a.accountId || Boolean(a.uid && stored?.uid === a.uid)
+    if (same && usable(stored) && stored.refresh) {
       // through what this process renewed it to, a save of which may not
       // have reached the store yet
       const now = latest(site, stored)
@@ -1363,25 +1429,79 @@ function spend(site, a, save, key) {
   return r
 }
 
+const fileLocks = new Map()
+const safeName = (id) => String(id).replace(/[^A-Za-z0-9._-]/g, "_")
+
+// The sign-in as the host has it on disk. A stub auth.lock (magpie answers
+// methods it lacks with one that never calls fn) still gives this process the
+// other process's rotated token once the file lock is held.
+async function storedOf(id) {
+  try {
+    const all = JSON.parse(await readFile(join(configDir(), "plugin-auth.json"), "utf8"))
+    return all?.[id]
+  } catch { return undefined }
+}
+
+// A cross-process mutex for the one-time refresh token. client.auth.lock is
+// used when magpie really runs it; otherwise this file lock keeps two plugin
+// instances from spending the same refresh token at once. The in-process
+// queue makes waiters fair, the mtime makes a lock left by a dead process
+// stale, and a failed refresh always releases the file.
+async function withFileLock(id, fn) {
+  const file = join(tmpdir(), `minimax-code-refresh-${safeName(id)}.lock`)
+  const prev = fileLocks.get(file) ?? Promise.resolve()
+  let release
+  const cur = new Promise((r) => { release = r })
+  fileLocks.set(file, cur)
+  await prev.catch(() => {})
+  try {
+    let handle
+    for (let i = 0; i < 200; i++) {
+      try {
+        handle = await open(file, "wx")
+        break
+      } catch (e) {
+        if (e?.code !== "EEXIST") throw e
+        try {
+          const st = await stat(file)
+          if (Date.now() - st.mtimeMs > 60_000) await unlink(file).catch(() => {})
+        } catch {}
+        await sleep(50)
+      }
+    }
+    if (!handle) throw new Error(`timed out waiting for ${id}'s refresh lock`)
+    try {
+      return await fn()
+    } finally {
+      try { await handle.close() } catch {}
+      await unlink(file).catch(() => {})
+    }
+  } finally {
+    if (fileLocks.get(file) === cur) fileLocks.delete(file)
+    release()
+  }
+}
+
 // inLock runs fn(stored) holding magpie's renewal lock of the account
-// (client.auth.lock), stored being its sign-in as saved now. Without one
-// (OpenCode, a magpie before it, whose client answers a method it lacks
-// with a stub that never calls fn, or a lock that failed before fn ran)
-// fn runs as before, with nothing stored.
+// (client.auth.lock), stored being its sign-in as saved now. When magpie has
+// no real lock (OpenCode, an older magpie, a stub that never calls fn, or a
+// lock that failed before fn ran) the file lock above is used instead.
 async function inLock(client, id, fn) {
   const lock = client?.auth?.lock
-  if (typeof lock !== "function") return fn(undefined)
-  let ran = false
-  let out
-  try {
-    await lock.call(client.auth, { path: { id } }, async (stored) => {
-      ran = true
-      out = await fn(stored)
-    })
-  } catch (e) {
-    if (ran) throw e
+  if (typeof lock === "function") {
+    let ran = false
+    let out
+    try {
+      await lock.call(client.auth, { path: { id } }, async (stored) => {
+        ran = true
+        out = await fn(stored)
+      })
+    } catch (e) {
+      if (ran) throw e
+    }
+    if (ran) return out
   }
-  return ran ? out : fn(undefined)
+  return withFileLock(id, async () => fn(await storedOf(id)))
 }
 
 // unsavedSince says a refresh this process made from the stored sign-in a
@@ -1494,7 +1614,7 @@ function accountSession(site, client, accountID = site.id) {
 // forgot is a key the user cannot get back from MiniMax. One file per uid,
 // 0600, beside magpie's config but not inside it (skill B1/H3).
 async function backupSignIn(site, record) {
-  const dir = join(homedir(), ".cache", "magpie")
+  const dir = cacheDir()
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const uid = String(record.uid || "account").replace(/[^A-Za-z0-9._-]/g, "_")
   const file = join(dir, `${site.id}-auth-${uid}.json`)
@@ -1503,8 +1623,43 @@ async function backupSignIn(site, record) {
   return file
 }
 
+// The explicit restore path. This is a method the user chooses; it never
+// resurrects a sign-in the user deliberately removed. Backups are verified
+// against MiniMax before they are handed to the host, newest first.
+async function restoreSignIn(site) {
+  let names
+  try { names = await readdir(cacheDir()) } catch { names = [] }
+  const files = names
+    .filter((n) => n.startsWith(`${site.id}-auth-`) && n.endsWith(".json"))
+    .sort((a, b) => b.localeCompare(a))
+  for (const name of files) {
+    let rec
+    try { rec = JSON.parse(await readFile(join(cacheDir(), name), "utf8")) } catch { continue }
+    if (!usable(rec) || !rec.refresh) continue
+    try {
+      const who = await identity(site, keyOf(rec))
+      const uid = who.realUserID || rec.uid || ""
+      const record = {
+        ...rec,
+        access: keyOf(rec),
+        refresh: rec.refresh,
+        expires: rec.expires,
+        accountId: who.email || who.name || rec.accountId || uid || site.name,
+        uid,
+        realUserID: who.realUserID,
+        ...(who.email ? { email: who.email } : {}),
+        ...(who.name ? { name: who.name } : {}),
+      }
+      return { ...record, type: "success" }
+    } catch {}
+  }
+  return { type: "failed", error: `no valid ${site.name} backup to restore` }
+}
+
 function makePlugin(site) {
-  return async ({ client, magpie } = {}) => {
+  return async ({ client, magpie } = {}, options = {}) => {
+    setFetchImpl(options?.fetch)
+    setNativeFetch(options?.fetch)
     const fresh = accountSession(site, client)
     // magpie's host (OpenCode has no magpie): see inputsOf
     const host = Boolean(magpie)
@@ -1773,6 +1928,10 @@ function makePlugin(site) {
               // if it is slow, the browser opens the site's device page and
               // callback() waits for the code and does the polling.
               const pending = startDevice(site)
+              // A callback may never be opened: keep the rejected device
+              // request from becoming an unhandled rejection after the
+              // 150ms race has already answered the host.
+              pending.catch(() => {})
               const quick = await Promise.race([pending, sleep(150).then(() => null)])
               const finish = async () => {
                 try {
@@ -1820,6 +1979,21 @@ function makePlugin(site) {
                     method: "auto",
                     callback: finish,
                   }
+            },
+          },
+          {
+            type: "oauth",
+            label: `Restore ${site.name} from this plugin's backup`,
+            async authorize() {
+              // Explicit, never automatic: a sign-out must stay a sign-out.
+              // The backup was written 0600 when the user signed in, and is
+              // checked against MiniMax before it is handed to the host.
+              return {
+                url: site.account,
+                instructions: `Restore the newest valid ${site.name} sign-in saved by this plugin; no browser step is needed.`,
+                method: "auto",
+                callback: async () => restoreSignIn(site),
+              }
             },
           },
         ],
@@ -2026,6 +2200,8 @@ function createToolRequest({ client, directory }) {
 }
 
 export const MiniMaxCodeToolsPlugin = async (input, options = {}) => {
+  setFetchImpl(options?.fetch)
+  setNativeFetch(options?.fetch)
   const request = createToolRequest(input)
   const compact = { compactTools: compactToolsOn(options) }
   return { tool: { ...createConnectorTools(request, compact).tool, ...createWebTools(request) } }
@@ -2035,4 +2211,4 @@ export const MiniMaxCodeAuthPlugin = makePlugin(SITES["minimax-code"])
 export const MiniMaxCodeGlobalAuthPlugin = makePlugin(SITES["minimax-code-global"])
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, resetCards, resetsOf, useReset, RESET_ACTION, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf, unreached, withStreamWatchdog }
+export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, resetCards, resetsOf, useReset, RESET_ACTION, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf, unreached, withStreamWatchdog, setPaths, setFetchImpl }

@@ -145,3 +145,18 @@ test("a non-SSE response passes through untouched", async () => {
   const plain = new Response('{"ok":true}', { headers: { "content-type": "application/json" } })
   expect(_internal.withStreamWatchdog(plain, 10)).toBe(plain)
 })
+
+test("a business refusal hidden in an SSE data frame comes back as an error event", async () => {
+  f = fakeMiniMax()
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => new Response(
+    'data: {"base_resp":{"status_code":1008,"status_msg":"账号余额不足"}}\n\n',
+    { headers: { "content-type": "text/event-stream" } },
+  ))
+  const opts = await loader()
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.status).toBe(200)
+  const text = await res.text()
+  expect(text).toContain("event: error")
+  expect(text).toContain("upstream_business_error")
+  expect(text).toContain("账号余额不足")
+})

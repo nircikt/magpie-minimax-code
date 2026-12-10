@@ -825,10 +825,15 @@ function sleep(ms, signal) {
   })
 }
 
-// for tests
+// Tests swap in a fake fetch; the plugin factory points this at magpie's
+// injected fetch when it has one, so uploads and downloads use its proxy.
+const nativeFetch = (...args) => globalThis.fetch(...args)
 export const _native = {
   IMAGE_NPM, MATRIX, mediaPath, aspectFromSize, durationOf, resolutionOf, areaOf, areaFromSize, mediaRef,
   visibleWaitMs: 8000, visibleStepMs: 1000, sleep,
-  // the upload POST and the video download; tests swap in a fake
-  fetch: (...args) => globalThis.fetch(...args),
+  fetch: nativeFetch,
+}
+
+export function setNativeFetch(fn) {
+  _native.fetch = typeof fn === "function" ? fn : nativeFetch
 }

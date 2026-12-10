@@ -99,6 +99,18 @@ node scripts/check.mjs
 
 `scripts/check.mjs` 检查 manifest、图标、工厂与钩子、静态模型、工具 JSON Schema，以及源码里是否混入本机路径或凭据字面量；发布包 `files` 已包含该脚本。
 
+## 1.0.6 自检修复
+
+- `options.fetch`：magpie 注入的 fetch 现在贯穿聊天、账号 API、OAuth 和图片/视频/搜索工具；测试继续可以替换 `globalThis.fetch`。
+- 动态模型目录：实时读取的模型条目同时写顶层 `toolcall`（兼容 0.1.5560 两种读取方式）。
+- 一次性 refresh token：magpie 的 `auth.lock` 是空实现时，改用临时目录里的跨进程文件锁；同一账号两处并发 401 只花费一次 refresh token，并校验存储中的账号身份。
+- 登录备份：显式新增「从插件备份恢复」登录方式；不会自动恢复用户主动退出的账号。
+- 错误归一化：插件生成的 429 一律带 `Retry-After: 60`（上游有值则保留）；SSE `data:` 帧里的业务拒绝转成 Anthropic `error` 事件，不再伪装成空回复成功。
+- 工具超时：`call_tool` 按工具档位区分 55 秒 / 10 分钟，普通工具不再一律等 10 分钟。
+- 设备码登录：150ms 硬预算之外未完成的设备请求不再产生未处理 Promise 拒绝。
+
+验证：`bun test` 244 pass / 0 fail，`node scripts/check.mjs` CHECK PASS。
+
 ## 说明
 
 积分由 MiniMax 提供，用于其自身服务；本插件让其它 agent 也使用这些积分。账号的使用限制由 MiniMax 决定。

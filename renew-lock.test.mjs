@@ -5,6 +5,9 @@
 // the account out (plugins#332).
 import "./nonet.mjs"
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { json } from "./fake.mjs"
 
 // two hosts of one magpie: the plugin loaded twice, sharing nothing but
@@ -144,4 +147,44 @@ test("magpie's own renewal (auth.refresh) takes no lock of the plugin's", async 
   expect(w.spent).toEqual(["r1"])
   expect(m.locks).toBe(0)
   expect(m.sets).toBe(0)
+})
+
+test("two hosts with stub auth.lock still spend the refresh token once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mmc-lock-"))
+  const config = join(dir, "config")
+  const store = join(config, "plugin-auth.json")
+  await mkdir(config, { recursive: true })
+  const initial = signIn()
+  await writeFile(store, JSON.stringify({ "minimax-code": initial }))
+  let open
+  const w = vendor(new Promise((ok) => (open = ok)))
+  const sets = []
+  // the client of a magpie whose auth.lock is a stub that never runs fn
+  const client = () => ({
+    auth: {
+      set: async ({ body }) => {
+        sets.push(body)
+        await writeFile(store, JSON.stringify({ "minimax-code": body }))
+      },
+      lock: async () => ({ data: undefined }),
+    },
+  })
+  for (const h of [hostA, hostB]) h._internal.setPaths({ config })
+  try {
+    const seen = { ...initial }
+    const a = send(hostA, client(), { ...seen })
+    const b = send(hostB, client(), { ...seen })
+    await Bun.sleep(30)
+    open()
+    const [ra, rb] = await Promise.all([a, b])
+    expect(w.spent).toEqual(["r1"])
+    expect(w.revoked).toBe(false)
+    expect(ra.status).toBe(200)
+    expect(rb.status).toBe(200)
+    expect(w.chats).toEqual(["Bearer new1", "Bearer new1"])
+    expect(sets.length).toBe(1)
+  } finally {
+    for (const h of [hostA, hostB]) h._internal.setPaths({})
+    await rm(dir, { recursive: true, force: true })
+  }
 })

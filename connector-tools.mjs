@@ -381,7 +381,8 @@ export function createConnectorTools(request, options = {}) {
       const cat = await catalog(request, r.site, r.signal, r.account)
       const entry = find(cat, name)
       const checkedArgs = checked(entry.input_schema_json ? parseSchema(entry.input_schema_json) : { type: "object" }, r.args.arguments)
-      return invoke(request, r.site, entry, checkedArgs, r.signal, GEN_MS, r.account)
+      const timeout = LONG.has(name.slice(MATRIX.length)) ? GEN_MS : CALL_MS
+      return invoke(request, r.site, entry, checkedArgs, r.signal, timeout, r.account)
     },
   }
 
