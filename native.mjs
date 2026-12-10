@@ -105,7 +105,7 @@ export function mediaModelOf(site, provider, m) {
     status: "active",
     headers: {},
     options: {},
-    cost: emptyCache,
+    cost: { ...emptyCache, cache: { ...emptyCache.cache } },
     limit: { context: 0, output: 0 },
     capabilities: {
       temperature: false,
@@ -289,7 +289,10 @@ async function generateImage(request, siteId, body, headers, signal, edits) {
 }
 
 async function startVideo(request, siteId, body, headers, signal) {
-  const req = (await mediaInput(body, headers)).fields
+  const input = await mediaInput(body, headers)
+  const req = input.fields
+  const files = input.files ?? []
+  const fileFor = (...names) => files.find((f) => names.includes(f.field))
   const model = str(req.model)
   if (!VIDEO_MODEL_IDS.includes(model)) {
     throw Object.assign(new Error("model must be one of " + VIDEO_MODEL_IDS.join(", ")), { status: 400 })
@@ -303,15 +306,25 @@ async function startVideo(request, siteId, body, headers, signal) {
   if (resolution) args.resolution = resolution
   const ratio = str(req.ratio) || aspectFromSize(req.size)
   if (ratio && ratio !== "auto") args.ratio = ratio
-  const start = await resolveMedia(request, siteId, req.input_reference ?? req.input_image, signal)
-  const end = await resolveMedia(request, siteId, req.last_frame ?? req.last_frame_image, signal)
+  const startFile = fileFor("input_reference", "input_reference[]", "input_image", "input_image[]")
+  const endFile = fileFor("last_frame", "last_frame[]", "last_frame_image", "last_frame_image[]")
+  const start = startFile
+    ? await uploadBytes(request, siteId, startFile, signal)
+    : await resolveMedia(request, siteId, req.input_reference ?? req.input_image, signal)
+  const end = endFile
+    ? await uploadBytes(request, siteId, endFile, signal)
+    : await resolveMedia(request, siteId, req.last_frame ?? req.last_frame_image, signal)
   if (start) {
     args.input_image = start
     args.reference_type = "first_frame"
   }
   if (end) args.last_frame_image = end
-  const refs = await resolveMediaList(request, siteId, req.reference_images, signal)
-  if (refs) args.reference_images = refs
+  const refs = []
+  for (const part of files.filter((f) => ["reference_images", "reference_images[]", "reference_image"].includes(f.field)))
+    refs.push(await uploadBytes(request, siteId, part, signal))
+  const fromList = await resolveMediaList(request, siteId, req.reference_images, signal)
+  if (fromList) refs.push(...fromList)
+  if (refs.length) args.reference_images = refs
   const result = await callMatrixTool(request, siteId, "submit_video_generation", args, { signal, timeoutMs: CALL_MS })
   const task = str(result?.task_id ?? result?.taskId ?? result?.id)
   if (!task) throw new Error("MiniMax video returned no task_id")
@@ -360,7 +373,10 @@ async function videoContent(request, siteId, id, signal) {
   // as the signed upload in this file.
   const download = AbortSignal.any([AbortSignal.timeout(CALL_MS), ...(signal ? [signal] : [])])
   const res = await _native.fetch(url, { signal: download, redirect: "follow" })
-  if (!res.ok) throw new Error("MiniMax video download: HTTP " + res.status)
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error("MiniMax video download: HTTP " + res.status)
+  }
   const headers = new Headers(res.headers)
   // fetch has already decoded the body: passing these on would have the
   // client decode it again, or expect the encoded length
@@ -472,10 +488,17 @@ export function mediaRef(value) {
     return { url }
   }
   if (value && typeof value === "object") {
-    const url = str(value.url)
-    if (!url) return undefined
+    const url = str(value.url) || str(value.image_url) || str(value.imageUrl)
+    if (!url) {
+      // OpenAI's ImageInputReferenceParam also allows file_id. A file id
+      // belongs to the host's file store, which this plugin cannot read;
+      // silently dropping the frame would generate a different video.
+      if (str(value.file_id) || str(value.fileId))
+        throw Object.assign(new Error("input_reference.file_id is not supported; pass an HTTPS URL or a data: URL"), { status: 400 })
+      return undefined
+    }
     const one = mediaRef(url)
-    const mime = maybeMime(value.mime_type)
+    const mime = maybeMime(value.mime_type ?? value.mimeType)
     if (mime) one.mime_type = mime
     return one
   }
@@ -492,7 +515,9 @@ async function uploadBytes(request, siteId, file, signal) {
   if (signed.maxBytes != null && bytes.length > signed.maxBytes) {
     throw new Error("the reference image is larger than the upload limit (" + signed.maxBytes + " bytes)")
   }
-  if (signed.uploadHost) await postSignedUpload(signed, { bytes, mime, filename }, signal)
+  // A schema that wanted the bytes inline (sentBytes) already uploaded them;
+  // posting the same bytes to a returned upload_host would upload twice.
+  if (signed.uploadHost && !signed.sentBytes) await postSignedUpload(signed, { bytes, mime, filename }, signal)
   else if (!signed.sentBytes) throw new Error("upload_temp_url returned no upload_host")
   const url = str(signed.tempUrl)
   if (!url) throw new Error("upload_temp_url returned no temp_url")
@@ -592,7 +617,10 @@ async function postSignedUpload(signed, file, signal) {
     abort.throwIfAborted?.()
     throw new Error("MiniMax upload: " + (e?.message ?? String(e)))
   }
-  if (!res.ok) throw new Error("MiniMax upload: HTTP " + res.status)
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error("MiniMax upload: HTTP " + res.status)
+  }
 }
 
 function allowedUploadHost(url) {
@@ -816,9 +844,13 @@ function sleep(ms, signal) {
       reject(signal.reason ?? new Error("aborted"))
       return
     }
-    const t = setTimeout(resolve, ms)
-    const onAbort = () => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
       clearTimeout(t)
+      signal?.removeEventListener("abort", onAbort)
       reject(signal.reason ?? new Error("aborted"))
     }
     signal?.addEventListener("abort", onAbort, { once: true })

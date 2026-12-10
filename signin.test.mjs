@@ -146,6 +146,83 @@ test("authorize answers at once even when the device-code host is slow", async (
   expect(got).toMatchObject({ type: "success", access: "slow-token", refresh: "slow-refresh" })
 })
 
+test("a stale backup is renewed before it is restored, and the backup follows", async () => {
+  f = fakeMiniMax()
+  f.route("POST /oauth2/token", () => json({ access_token: "fresh-token", refresh_token: "fresh-refresh", token_type: "Bearer", expires_in: 3600 }))
+  f.route("GET /v1/api/user/info", (r) => r.headers.get("authorization") === "Bearer fresh-token" ? userInfo() : json({ error: "expired" }, 401))
+  const cache = join(backupDir, "stale-restore", "magpie")
+  await mkdir(cache, { recursive: true })
+  const file = join(cache, "minimax-code-auth-u-42.json")
+  await writeFile(file, JSON.stringify({
+    type: "oauth", access: "stale-token", refresh: "stale-refresh",
+    expires: Date.now() - 60_000, uid: "u-42", backup: file,
+    backedUpAt: new Date(Date.now() - 86_400_000).toISOString(),
+  }))
+  _internal.setPaths({ cache })
+  try {
+    const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+    const got = await (await hooks.auth.methods[1].authorize()).callback()
+    expect(got.type).toBe("success")
+    expect(got.access).toBe("fresh-token")
+    expect(got.refresh).toBe("fresh-refresh")
+    expect(got.expires).toBeGreaterThan(Date.now() + 3500_000)
+    expect(got.backup).toBe(file)
+    const saved = JSON.parse(await readFile(file, "utf8"))
+    expect(saved.access).toBe("fresh-token")
+    expect(saved.refresh).toBe("fresh-refresh")
+  } finally {
+    _internal.setPaths({})
+  }
+})
+
+test("restore takes the newest backup by its backed-up time, not its filename", async () => {
+  f = fakeMiniMax()
+  f.route("GET /v1/api/user/info", userInfo)
+  const cache = join(backupDir, "newest-restore", "magpie")
+  await mkdir(cache, { recursive: true })
+  const older = join(cache, "minimax-code-auth-z.json")
+  const newer = join(cache, "minimax-code-auth-a.json")
+  await writeFile(older, JSON.stringify({
+    type: "oauth", access: "older-token", refresh: "older-refresh",
+    expires: Date.now() + 3600_000, uid: "u-old", backedUpAt: new Date(Date.now() - 86_400_000).toISOString(),
+  }))
+  await writeFile(newer, JSON.stringify({
+    type: "oauth", access: "newer-token", refresh: "newer-refresh",
+    expires: Date.now() + 3600_000, uid: "u-new", backedUpAt: new Date().toISOString(),
+  }))
+  _internal.setPaths({ cache })
+  try {
+    const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+    const got = await (await hooks.auth.methods[1].authorize()).callback()
+    expect(got.type).toBe("success")
+    expect(got.access).toBe("newer-token")
+    expect(got.uid).toBe("u-42") // the identity check names the account, not the filename
+  } finally {
+    _internal.setPaths({})
+  }
+})
+
+test("a token renewal keeps the 0600 backup current", async () => {
+  f = fakeMiniMax()
+  f.route("POST /oauth2/device/code", () => json({ device_code: "d", user_code: "BCDE", verification_uri: "https://x/", expires_in: 60, interval: 0.01 }))
+  f.route("POST /oauth2/token", (r) => r.form?.grant_type === "refresh_token"
+    ? json({ access_token: "renewed-token", refresh_token: "renewed-refresh", token_type: "Bearer", expires_in: 3600 })
+    : json({ access_token: "first-token", refresh_token: "first-refresh", token_type: "Bearer", expires_in: 3600 }))
+  f.route("GET /v1/api/user/info", userInfo)
+  const hooks = await MiniMaxCodeAuthPlugin({ client: {} })
+  const got = await (await hooks.auth.methods[0].authorize()).callback()
+  expect(got.type).toBe("success")
+  expect(typeof got.backup).toBe("string")
+  const renewed = await hooks.auth.refresh({ ...got, type: "oauth" })
+  expect(renewed.access).toBe("renewed-token")
+  expect(renewed.refresh).toBe("renewed-refresh")
+  await Bun.sleep(20)
+  const saved = JSON.parse(await readFile(got.backup, "utf8"))
+  expect(saved.access).toBe("renewed-token")
+  expect(saved.refresh).toBe("renewed-refresh")
+  expect(saved.backup).toBe(got.backup)
+})
+
 test("the backup can be restored explicitly after the host lost the sign-in", async () => {
   f = fakeMiniMax()
   f.route("GET /v1/api/user/info", userInfo)

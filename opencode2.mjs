@@ -212,7 +212,7 @@ export function modelOf(providerID, provider, key, m) {
     cost: [{ input: money(c.input), output: money(c.output), cache: { read: money(cache.read ?? c.cache_read), write: money(cache.write ?? c.cache_write) } }],
     status,
     enabled: true,
-    limit: { context: int(m.limit?.context, 128000) || 128000, output: int(m.limit?.output, 8192) || 8192 },
+    limit: { context: int(m.limit?.context, 128000), output: int(m.limit?.output, 8192) },
   }
   if (m.limit?.input) out.limit.input = int(m.limit.input)
   if (npm && npm !== provider.npm) out.package = packageOf(npm)

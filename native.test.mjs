@@ -3,6 +3,7 @@
 // fetch answers by calling MiniMax Code's real Matrix and web_search APIs.
 import "./nonet.mjs"
 import { expect, test } from "bun:test"
+import { getEventListeners } from "node:events"
 import { MiniMaxCodeAuthPlugin, MiniMaxCodeGlobalAuthPlugin, MiniMaxCodeToolsPlugin, _internal } from "./index.mjs"
 import { callMatrixTool } from "./connector-tools.mjs"
 import {
@@ -303,6 +304,12 @@ const UPLOAD_SCHEMA = JSON.stringify({
   properties: { filename: { type: "string" }, mime_type: { type: "string" } },
   required: ["filename", "mime_type"],
 })
+const UPLOAD_DATA_SCHEMA = JSON.stringify({
+  type: "object",
+  additionalProperties: false,
+  properties: { data: { type: "string" }, filename: { type: "string" }, mime_type: { type: "string" } },
+  required: ["data"],
+})
 
 // magpieEditsBody is the multipart body draw.go builds for a plugin
 // drawer that is not Codex or SenseNova: text fields, then image file
@@ -397,6 +404,42 @@ test("an images/edits multipart body is uploaded through upload_temp_url, then g
   })
 })
 
+test("an upload schema that took the bytes inline is not posted a second time", async () => {
+  let posts = 0
+  await withFakeFetch(async () => {
+    posts++
+    return new Response("ok")
+  }, async () => {
+    const t = transport({
+      [LIST]: catalog([entry("upload_temp_url", { input_schema_json: UPLOAD_DATA_SCHEMA }), entry("generate_image"), entry("get_asset_url")]),
+      [CALL]: (r) => {
+        const name = r.body.runtime_tool_name
+        const args = JSON.parse(r.body.arguments_json)
+        if (name.endsWith("upload_temp_url")) {
+          expect(args.data).toBe(PNG.toString("base64"))
+          return { result_json: JSON.stringify({ upload_host: "https://upload.example/put", temp_url: "https://temp.example/frame.png", fields: {} }) }
+        }
+        if (name.endsWith("generate_image")) {
+          expect(args.requests[0].reference_images).toEqual([{ url: "https://temp.example/frame.png", mime_type: "image/png" }])
+          return { result_json: JSON.stringify({ success_items: [{ node_id: "n-inline", file_name: "x.png" }] }) }
+        }
+        if (name.endsWith("get_asset_url")) return { result_json: JSON.stringify({ download_url: "https://cdn.example/x.png" }) }
+        throw new Error("unexpected " + name)
+      },
+    })
+    const res = await handleMediaFetch(
+      "https://agent.minimax.cn/mavis/api/v1/llm/v1/images/edits",
+      {
+        method: "POST",
+        body: JSON.stringify({ model: "MiniMax-Image", prompt: "edit", image: "data:image/png;base64," + PNG.toString("base64") }),
+      },
+      { request: t.request, siteId: "minimax-code" },
+    )
+    expect(res.status).toBe(200)
+    expect(posts).toBe(0)
+  })
+})
+
 test("a video data: input_reference is uploaded; an https URL is passed through", async () => {
   const posted = []
   await withFakeFetch(async (req) => {
@@ -468,6 +511,86 @@ test("a video data: input_reference is uploaded; an https URL is passed through"
     reference_type: "first_frame",
   })
 })
+
+test("a video input_reference image_url object and a multipart file are not dropped", async () => {
+  // OpenAI's video params allow { image_url } as well as a bare string.
+  const t = transport({
+    [LIST]: catalog([entry("submit_video_generation")]),
+    [CALL]: { result_json: JSON.stringify({ task_id: "task-image-url" }) },
+  })
+  const res = await handleMediaFetch(
+    "https://agent.minimax.cn/mavis/api/v1/llm/v1/videos",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        model: "MiniMax-H3",
+        prompt: "a wave",
+        input_reference: { image_url: "https://cdn.example/frame.png", mime_type: "image/png" },
+      }),
+    },
+    { request: t.request, siteId: "minimax-code" },
+  )
+  expect(res.status).toBe(200)
+  expect(JSON.parse(t.sent.find((s) => s.path === CALL).body.arguments_json)).toMatchObject({
+    input_image: { url: "https://cdn.example/frame.png", mime_type: "image/png" },
+    reference_type: "first_frame",
+  })
+
+  // A drawer/SDK uploads the first frame as a multipart file part.
+  const posted = []
+  await withFakeFetch(async (req) => {
+    posted.push(await req.formData())
+    return new Response("ok")
+  }, async () => {
+    const upload = transport({
+      [LIST]: catalog([entry("upload_temp_url", { input_schema_json: UPLOAD_SCHEMA }), entry("submit_video_generation")]),
+      [CALL]: (r) => {
+        const name = r.body.runtime_tool_name
+        const args = JSON.parse(r.body.arguments_json)
+        if (name.endsWith("upload_temp_url")) {
+          return { result_json: JSON.stringify({ upload_host: "https://upload.example/put", temp_url: "https://temp.example/frame.png", fields: {} }) }
+        }
+        if (name.endsWith("submit_video_generation")) {
+          expect(args.input_image).toEqual({ url: "https://temp.example/frame.png", mime_type: "image/png" })
+          return { result_json: JSON.stringify({ task_id: "task-file" }) }
+        }
+        throw new Error("unexpected " + name)
+      },
+    })
+    const form = new FormData()
+    form.set("model", "MiniMax-H3")
+    form.set("prompt", "a wave from this frame")
+    form.set("input_reference", new Blob([PNG], { type: "image/png" }), "frame.png")
+    const got = await handleMediaFetch(
+      "https://agent.minimax.cn/mavis/api/v1/llm/v1/videos",
+      { method: "POST", body: form },
+      { request: upload.request, siteId: "minimax-code" },
+    )
+    expect(got.status).toBe(200)
+    expect(posted).toHaveLength(1)
+    expect(posted[0].get("file")).toBeInstanceOf(Blob)
+  })
+})
+
+test("a video input_reference file_id fails clearly instead of generating without it", async () => {
+  const res = await handleMediaFetch(
+    "https://agent.minimax.cn/mavis/api/v1/llm/v1/videos",
+    {
+      method: "POST",
+      body: JSON.stringify({ model: "MiniMax-H3", prompt: "a wave", input_reference: { file_id: "file-123" } }),
+    },
+    { request: async () => { throw new Error("should not reach Matrix") }, siteId: "minimax-code" },
+  )
+  expect(res.status).toBe(400)
+  expect(await res.text()).toContain("file_id")
+})
+
+test("sleep removes its abort listener when the timer wins", async () => {
+  const ac = new AbortController()
+  await _native.sleep(1, ac.signal)
+  expect(getEventListeners(ac.signal, "abort")).toHaveLength(0)
+})
+
 
 test("get_asset_url is asked again while the URL still has /visible/", async () => {
   const previous = { visibleWaitMs: _native.visibleWaitMs, visibleStepMs: _native.visibleStepMs, sleep: _native.sleep }

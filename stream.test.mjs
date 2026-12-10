@@ -72,6 +72,19 @@ test("the answer comes uncompressed, as the events come", async () => {
   expect(at[at.length - 1] - at[0]).toBeGreaterThan(150)
 })
 
+test("a non-JSON 200 drops the encoding fetch already decoded", async () => {
+  f = fakeMiniMax()
+  const packed = Bun.gzipSync(Buffer.from("plain answer"))
+  f.route("POST /mavis/api/v1/llm/v1/messages", () => new Response(packed, {
+    headers: { "content-type": "text/plain", "content-encoding": "gzip", "content-length": String(packed.length) },
+  }))
+  const opts = await loader()
+  const res = await opts.fetch(opts.baseURL + "/messages", { method: "POST", body })
+  expect(res.headers.get("content-encoding")).toBeNull()
+  expect(res.headers.get("content-length")).toBeNull()
+  expect(await res.text()).toBe("plain answer")
+})
+
 // ---- body idle watchdog ------------------------------------------------------
 // A 200 + text/event-stream can go quiet after its headers (only keepalive
 // comments arrive). The watchdog must end it with an error event instead of

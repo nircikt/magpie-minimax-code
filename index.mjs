@@ -634,8 +634,14 @@ async function accountCall(site, path, opts, what) {
       throw new Error(`${what}: ${new URL(origin).host} couldn't be reached (${whyUnreached(e)}), nor ${new URL(alt).host} (${whyUnreached(e2)})`)
     }
   }
-  if (res.status === 401 || res.status === 403) throw new AccountRefused(`${what}: the sign-in was refused (HTTP ${res.status})`, res.status)
-  if (!res.ok) throw Object.assign(new Error(`${what}: HTTP ${res.status}`), { status: res.status })
+  if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => {})
+    throw new AccountRefused(`${what}: the sign-in was refused (HTTP ${res.status})`, res.status)
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw Object.assign(new Error(`${what}: HTTP ${res.status}`), { status: res.status })
+  }
   let env
   try {
     env = obj(JSON.parse(await res.text()))
@@ -974,10 +980,21 @@ async function ledgerBatches(site, access, userID, budgetMs = LEDGER_BUDGET_MS, 
     // No time left for another page: an unfinished ledger must not count as
     // a whole one, so return null and leave the balance alone.
     if (Date.now() >= deadline || signal?.aborted) return null
-    const env = await accountCall(site, "/minimax-cloud/api/v1/credit/details", {
-      access, userID, origin: site.agent, signal,
-      query: { ...CHECKIN_QUERY, page_number: String(page), page_size: String(LEDGER_PAGE), include_expired: "true" },
-    }, "credits")
+    // The whole ledger has LEDGER_BUDGET_MS, not each page: a page that
+    // stalls must not spend the next page's time too. accountCall adds its
+    // own 15s guard; this one ends at the remaining ledger budget.
+    const left = Math.max(1, Math.min(15000, deadline - Date.now()))
+    const pageSignal = AbortSignal.any([AbortSignal.timeout(left), ...(signal ? [signal] : [])])
+    let env
+    try {
+      env = await accountCall(site, "/minimax-cloud/api/v1/credit/details", {
+        access, userID, origin: site.agent, signal: pageSignal,
+        query: { ...CHECKIN_QUERY, page_number: String(page), page_size: String(LEDGER_PAGE), include_expired: "true" },
+      }, "credits")
+    } catch (e) {
+      if (e?.name === "TimeoutError" || e?.name === "AbortError" || pageSignal.aborted) return null
+      throw e
+    }
     const d = Array.isArray(env.details) ? env : obj(env.data)
     if (!Array.isArray(d?.details) || typeof d.total_count !== "number") return null
     out.push(...d.details)
@@ -1306,6 +1323,10 @@ async function answer(res, renewed) {
       }
       return new Response(text, { status: res.status, statusText: res.statusText, headers })
     }
+    // fetch has already decoded a compressed body; a surviving
+    // content-encoding would make the host decode it a second time.
+    headers.delete("content-length")
+    headers.delete("content-encoding")
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
   }
   const text = await res.text()
@@ -1421,7 +1442,12 @@ function spend(site, a, save, key) {
       forgetOld()
       const d = { got, at: Date.now() }
       renewed.set(key, d)
-      if ((await save(storedShape({ ...a, ...got }))) === false) d.unsaved = true
+      const rec = { ...a, ...got }
+      if ((await save(storedShape(rec))) === false) d.unsaved = true
+      // A backup made at sign-in holds the refresh token this renewal just
+      // spent. Keep it current, or an explicit restore after the host lost
+      // the sign-in would hand MiniMax a spent token and fail.
+      void refreshBackup(site, rec).catch(() => {})
       return got
     })().finally(() => renewing.delete(key))
     renewing.set(key, r)
@@ -1618,38 +1644,83 @@ async function backupSignIn(site, record) {
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const uid = String(record.uid || "account").replace(/[^A-Za-z0-9._-]/g, "_")
   const file = join(dir, `${site.id}-auth-${uid}.json`)
-  await writeFile(file, JSON.stringify({ ...storedShape(record), backedUpAt: new Date().toISOString() }, null, 2), { mode: 0o600 })
+  record.backup = file
+  record.backedUpAt = new Date().toISOString()
+  await writeFile(file, JSON.stringify({ ...storedShape(record), backedUpAt: record.backedUpAt }, null, 2), { mode: 0o600 })
   await chmod(file, 0o600)
   return file
 }
 
+// refreshBackup keeps the 0600 copy made at sign-in current after a token
+// rotation. Only a record that names its own backup is updated, so a test or
+// another host's account can never make this plugin overwrite an unrelated
+// file in the cache directory.
+async function refreshBackup(site, record) {
+  if (typeof record?.backup !== "string") return false
+  const uid = String(record.uid || "account").replace(/[^A-Za-z0-9._-]/g, "_")
+  const file = join(cacheDir(), `${site.id}-auth-${uid}.json`)
+  if (record.backup !== file) return false
+  try { await stat(file) } catch { return false }
+  const backedUpAt = new Date().toISOString()
+  await writeFile(file, JSON.stringify({ ...storedShape(record), backup: file, backedUpAt }, null, 2), { mode: 0o600 })
+  await chmod(file, 0o600)
+  return true
+}
+
 // The explicit restore path. This is a method the user chooses; it never
 // resurrects a sign-in the user deliberately removed. Backups are verified
-// against MiniMax before they are handed to the host, newest first.
+// against MiniMax before they are handed to the host, newest first. A backup
+// written at sign-in can be older than its access token, and a refresh token
+// is single-use, so a stale access token is renewed before the identity check
+// and the backup is brought up to date.
 async function restoreSignIn(site) {
   let names
   try { names = await readdir(cacheDir()) } catch { names = [] }
-  const files = names
-    .filter((n) => n.startsWith(`${site.id}-auth-`) && n.endsWith(".json"))
-    .sort((a, b) => b.localeCompare(a))
-  for (const name of files) {
-    let rec
-    try { rec = JSON.parse(await readFile(join(cacheDir(), name), "utf8")) } catch { continue }
-    if (!usable(rec) || !rec.refresh) continue
+  const candidates = []
+  for (const name of names) {
+    if (!name.startsWith(`${site.id}-auth-`) || !name.endsWith(".json")) continue
+    const file = join(cacheDir(), name)
+    let rec, info
     try {
-      const who = await identity(site, keyOf(rec))
+      rec = JSON.parse(await readFile(file, "utf8"))
+      info = await stat(file)
+    } catch { continue }
+    if (!usable(rec) || !rec.refresh) continue
+    const at = Date.parse(rec.backedUpAt) || info.mtimeMs || 0
+    candidates.push({ rec, file, at })
+  }
+  candidates.sort((a, b) => b.at - a.at)
+  for (const { rec, file } of candidates) {
+    let access = keyOf(rec)
+    let refresh = rec.refresh
+    let expires = rec.expires
+    try {
+      // The access token is short-lived; the refresh token is the durable
+      // part. Renew first when the access token is at or near its end.
+      if (!(expires && Date.now() < expires - 60_000)) {
+        const t = await refreshToken(site, refresh)
+        access = t.access
+        refresh = t.refresh || refresh
+        expires = t.expires
+      }
+      const who = await identity(site, access)
       const uid = who.realUserID || rec.uid || ""
       const record = {
         ...rec,
-        access: keyOf(rec),
-        refresh: rec.refresh,
-        expires: rec.expires,
+        access,
+        refresh,
+        expires,
         accountId: who.email || who.name || rec.accountId || uid || site.name,
         uid,
         realUserID: who.realUserID,
         ...(who.email ? { email: who.email } : {}),
         ...(who.name ? { name: who.name } : {}),
+        backup: file,
+        backedUpAt: new Date().toISOString(),
       }
+      // Keep the backup itself current, so a second restore uses the token
+      // this one just spent rather than the one it replaced.
+      await refreshBackup(site, record).catch(() => {})
       return { ...record, type: "success" }
     } catch {}
   }
