@@ -23,7 +23,7 @@ assert.ok(pkg.magpie.maxConcurrency >= 1)
 assert.equal(pkg.scripts.test, "bun test")
 assert.equal(pkg.scripts.check, "node scripts/check.mjs")
 
-const { MiniMaxCodeAuthPlugin, MiniMaxCodeGlobalAuthPlugin, MiniMaxCodeToolsPlugin, _internal } = await import(pathToFileURL(path.join(root, "index.mjs")).href)
+const { MiniMaxCodeAuthPlugin, MiniMaxCodeGlobalAuthPlugin, _internal } = await import(pathToFileURL(path.join(root, "index.mjs")).href)
 for (const [factory, id] of [[MiniMaxCodeAuthPlugin, "minimax-code"], [MiniMaxCodeGlobalAuthPlugin, "minimax-code-global"]]) {
   const hooks = await factory({ client: {} })
   assert.equal(hooks.auth.provider, id)
@@ -33,6 +33,7 @@ for (const [factory, id] of [[MiniMaxCodeAuthPlugin, "minimax-code"], [MiniMaxCo
   assert.equal(typeof hooks.auth.loader, "function")
   assert.equal(typeof hooks.auth.usage, "function")
   assert.equal(typeof hooks.auth.refresh, "function")
+  assert.equal(hooks.tool, undefined, "no tool hooks: this plugin serves the provider only")
   const cfg = {}
   await hooks.config(cfg)
   const models = cfg.provider[id]?.models
@@ -44,20 +45,9 @@ for (const [factory, id] of [[MiniMaxCodeAuthPlugin, "minimax-code"], [MiniMaxCo
     assert.equal(typeof m.limit?.context, "number", "static context limit")
   }
 }
-const tools = await MiniMaxCodeToolsPlugin({ client: {} })
-assert.ok(Object.keys(tools.tool).length >= 15)
-for (const [name, t] of Object.entries(tools.tool)) {
-  assert.match(name, /^[A-Za-z0-9_-]{1,48}$/)
-  assert.equal(typeof t.description, "string")
-  assert.equal(typeof t.execute, "function")
-  assert.equal(t.args?.type, "object", `${name}: JSON Schema`)
-  assert.ok(t.args.properties && typeof t.args.properties === "object", `${name}: properties`)
-  assert.ok(Array.isArray(t.args.required), `${name}: required`)
-  assert.equal(t.args.additionalProperties, false, `${name}: closed schema`)
-}
 assert.equal(typeof _internal.withStreamWatchdog, "function")
 
-const scan = ["index.mjs", "native.mjs", "connector-tools.mjs", "web-tools.mjs", "opencode.mjs", "opencode2.mjs", "magpie.mjs"]
+const scan = ["index.mjs", "opencode.mjs", "opencode2.mjs", "magpie.mjs"]
 const bad = []
 for (const name of scan) {
   const text = readFileSync(path.join(root, name), "utf8")
@@ -66,4 +56,4 @@ for (const name of scan) {
 }
 assert.deepEqual(bad, [], bad.join("; "))
 
-console.log(`CHECK PASS · ${Object.keys(tools.tool).length} tools · ${Object.keys(_internal.MODELS).length} models · icon ${svg.length}B`)
+console.log(`CHECK PASS · ${_internal.MODELS.length} models · icon ${svg.length}B`)

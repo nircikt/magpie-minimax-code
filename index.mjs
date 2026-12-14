@@ -14,9 +14,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { chmod, mkdir, open, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import { compactToolsOn, createConnectorTools } from "./connector-tools.mjs"
-import { createWebTools } from "./web-tools.mjs"
-import { mediaConfigModels, setNativeFetch, withMediaModels, createSearchHook, handleMediaFetch } from "./native.mjs"
 import { offPeakWindow } from "./src/activity.mjs"
 
 // Accounts are short-lived OAuth sign-ins: magpie schedules auth.refresh
@@ -265,7 +262,6 @@ function configModels(magpie) {
         variants: variants(m),
       }]
     })),
-    ...mediaConfigModels(),
   }
 }
 
@@ -1227,8 +1223,8 @@ function withStreamWatchdog(res, idleMs = BODY_IDLE_MS) {
 
 // raceCancel resolves with p's outcome, but ends early with a { cancelled }
 // rejection when signal fires first. The underlying promise is NOT rejected:
-// callers share it (a renewal in flight is one request for chat, media and
-// the usage card alike), and aborting it would fail the unrelated ones. A
+// callers share it (a renewal in flight is one request for chat and the
+// usage card alike), and aborting it would fail the unrelated ones. A
 // late rejection from p is caught and dropped here.
 function raceCancel(p, signal) {
   if (!signal) return p
@@ -1730,7 +1726,6 @@ async function restoreSignIn(site) {
 function makePlugin(site) {
   return async ({ client, magpie } = {}, options = {}) => {
     setFetchImpl(options?.fetch)
-    setNativeFetch(options?.fetch)
     const fresh = accountSession(site, client)
     // magpie's host (OpenCode has no magpie): see inputsOf
     const host = Boolean(magpie)
@@ -1748,8 +1743,6 @@ function makePlugin(site) {
         p.api ??= api(site)
         p.models = { ...configModels(host), ...(p.models ?? {}) }
       },
-      // Magpie lists this beside Tavily and the rest, signed in as this site
-      search: createSearchHook(site, (access, path, body, opts) => postTool(site, access, path, body, opts)),
       // the conversation's id, which MiniMax Code sends with each request
       "chat.headers": async (input, output) => {
         const id = input?.model?.providerID ?? input?.provider?.info?.id
@@ -1765,7 +1758,7 @@ function makePlugin(site) {
             const { a } = await fresh(async () => auth)
             const ms = await liveModels(site, a.access)
             if (!ms.length) return fellBack(provider.models)
-            return withMediaModels(Object.fromEntries(ms.map((m) => [m.id, modelOf(site, provider, m, host)])), site, provider)
+            return Object.fromEntries(ms.map((m) => [m.id, modelOf(site, provider, m, host)]))
           } catch (e) {
             if (e instanceof SignInExpired) throw e
             return provider.models
@@ -1836,24 +1829,8 @@ function makePlugin(site) {
                 return send().then((r) => withStreamWatchdog(r))
               }
               let { a, renewed: did } = await fresh(getAuth)
-              // A 401 is renewed per tool call inside the transport, and
-              // only that call is asked again: retrying the whole media
-              // request would run a paid generate_image a second time when
-              // the 401 came on the get_asset_url after it.
-              const mediaRequest = makeTokenRequest(site, a.access, async (rejected) => {
-                ;({ a } = await fresh(getAuth, rejected))
-                did = true
-                return a.access
-              })
               let res
               try {
-                res = await handleMediaFetch(url, {
-                  method: init?.method ?? req?.method ?? "POST",
-                  body,
-                  headers: init?.headers ?? req?.headers,
-                  signal: init?.signal ?? req?.signal,
-                }, { request: mediaRequest, siteId: site.id })
-                if (res) return answer(res, did)
                 res = await send(a)
                 if (res.status === 401) {
                   // the token was turned away before its end: a newer one
@@ -1878,7 +1855,7 @@ function makePlugin(site) {
         },
         // Stop waiting for a promise on cancellation without rejecting the
         // promise itself: fresh()/spend() shares one in-flight renewal across
-        // chat, media and this card. Passing the signal into that chain would
+        // chat and this card. Passing the signal into that chain would
         // abort the shared refresh and fail unrelated requests; racing here
         // ends only the card read, leaving the renewal to finish and save.
         async usage(getAuth, provider, opts) {
@@ -2073,213 +2050,8 @@ function makePlugin(site) {
   }
 }
 
-// Tools run outside a chat account's scope. Read the explicitly selected
-// account afresh for each call; the site's first stored account is the default.
-function toolHttpError(site, status) {
-  return Object.assign(new Error(site.name + " tool API: HTTP " + status), { status })
-}
-
-function redactSecrets(message, secrets) {
-  let out = String(message)
-  for (const secret of secrets) if (secret) out = out.replaceAll(secret, "<redacted>")
-  return out
-}
-
-function toolRequestInit(site, access, path, body, abort) {
-  return {
-    url: new URL(path, site.llm).href,
-    init: {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": "MiniMaxAgent", Authorization: "Bearer " + access },
-      body: JSON.stringify(body ?? {}),
-      signal: abort,
-    },
-    what: site.name + " tool API",
-  }
-}
-
-// MiniMax reports some account refusals inside the envelope (HTTP 200)
-// rather than as an HTTP status. These codes, from MiniMax's published
-// error code list, are thrown with the HTTP status they mean, so magpie
-// rests the account for search the way it does for a real 429 or 402:
-// rate, token, connection and plan-window limits are 429; no balance or
-// credit is 402. Any other code is thrown with no status.
-const REFUSAL_STATUS = new Map([
-  [1002, 429], [1039, 429], [1041, 429], [1045, 429], [2045, 429], [2056, 429], [2062, 429],
-  [1008, 402], [2053, 402],
-])
-function envelopeError(code, message) {
-  const err = new Error("MiniMax tool API: " + (message ?? "status " + code))
-  const status = REFUSAL_STATUS.get(code)
-  if (status) err.status = status
-  return err
-}
-
-// parseToolEnvelope reads one tool API response: a non-OK status is
-// thrown with that status (so a 401 can be renewed), then the JSON
-// envelope and base_resp are checked the same way for chat tools and
-// the native media/search path.
-async function parseToolEnvelope(res, site, abort) {
-  if (!res.ok) throw toolHttpError(site, res.status)
-  let env
-  try { env = obj(JSON.parse(await res.text())) } catch {
-    abort.throwIfAborted()
-    throw new Error("MiniMax tool API: invalid JSON response")
-  }
-  if (!env) throw new Error("MiniMax tool API: expected a JSON object")
-  if (env.code !== undefined) {
-    const { code: rawCode, message, ...payload } = env
-    const code = num(rawCode)
-    if (code === undefined) throw new Error("MiniMax tool API: invalid response code")
-    if (code !== 0) throw envelopeError(code, str(env, "message"))
-    if (env.base_resp === undefined) env = { ...payload, base_resp: { status_code: code, status_msg: message } }
-  }
-  if (env.base_resp !== undefined) {
-    const br = obj(env.base_resp)
-    const code = br && num(br.status_code)
-    if (code === undefined) throw new Error("MiniMax tool API: invalid base_resp")
-    if (code !== 0) throw envelopeError(code, str(br, "status_msg"))
-  }
-  checked(env, "MiniMax tool API")
-  abort.throwIfAborted()
-  return env
-}
-
-async function postTool(site, access, path, body, { signal, timeoutMs = 30000 } = {}) {
-  const abort = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])
-  abort.throwIfAborted()
-  const req = toolRequestInit(site, access, path, body, abort)
-  const res = await siteFetch(site, req.url, req.init, req.what)
-  try {
-    return await parseToolEnvelope(res, site, abort)
-  } catch (e) {
-    e.message = redactSecrets(e.message, [access])
-    throw e
-  }
-}
-
-// makeTokenRequest is the tool transport for one signed-in account. Like
-// createToolRequest, a 401 is renewed per HTTP call: renewAccess(rejected)
-// gives a newer token, and only the call that got the 401 is sent again.
-// Later calls keep the newer token. Without renewAccess a 401 is thrown
-// with its status.
-function makeTokenRequest(site, access, renewAccess) {
-  let current = access
-  const secrets = new Set([access])
-  const request = async (siteID, path, body, { signal, timeoutMs = 30000 } = {}) => {
-    if (siteID !== site.id) throw new Error("account must belong to the selected MiniMax Code site")
-    const abort = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])
-    abort.throwIfAborted()
-    const send = (token) => {
-      abort.throwIfAborted()
-      const req = toolRequestInit(site, token, path, body, abort)
-      return siteFetch(site, req.url, req.init, req.what)
-    }
-    try {
-      const sent = current
-      let res = await send(sent)
-      if (res.status === 401 && renewAccess) {
-        await res.body?.cancel()
-        // another call may have renewed it already
-        if (current === sent) current = await renewAccess(sent)
-        secrets.add(current)
-        res = await send(current)
-      }
-      return await parseToolEnvelope(res, site, abort)
-    } catch (e) {
-      e.message = redactSecrets(e.message, secrets)
-      throw e
-    }
-  }
-  // One connector-catalog read per media operation. This request is made
-  // fresh for each chat fetch and is bound to one account, so every tool
-  // call in that operation (upload, generate, asset url…) can safely share
-  // the first catalog read. catalog() only uses this slot when present; the
-  // tools plugin's long-lived request stays fresh as before.
-  request.catalogCache = new Map()
-  return request
-}
-
-function createToolRequest({ client, directory }) {
-  const sessions = new Map()
-  return async (siteID, path, body, { signal, timeoutMs = 30000, account } = {}) => {
-    const site = SITES[siteID]
-    if (!site) throw new Error("unknown MiniMax Code site")
-    let id = account
-    const belongs = (key) => typeof key === "string" && (key === site.id || key.startsWith(site.id + "#") && key.length > site.id.length + 1)
-    if (id !== undefined && !belongs(id))
-      throw new Error("account must belong to the selected MiniMax Code site")
-    if (!directory) throw new Error("MiniMax tools require Magpie's config directory")
-    const abort = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])
-    abort.throwIfAborted()
-    // Stop this tool promptly while a shared token rotation finishes and saves.
-    const wait = async (pending) => {
-      let onAbort
-      const cancelled = new Promise((_, reject) => {
-        onAbort = () => reject(abort.reason)
-        abort.addEventListener("abort", onAbort, { once: true })
-      })
-      try {
-        abort.throwIfAborted()
-        return await Promise.race([pending, cancelled])
-      } finally { abort.removeEventListener("abort", onAbort) }
-    }
-    const getAuth = async () => {
-      let store
-      try {
-        store = obj(JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8")))
-      } catch (e) {
-        if (e.code === "ENOENT") throw new Error("Sign in to " + site.name + " in Magpie before using its tools")
-        throw new Error("MiniMax tools: Magpie's plugin-auth.json could not be read")
-      }
-      if (!store) throw new Error("MiniMax tools: invalid Magpie account store")
-      // Resolve once per call so a retry stays on the same account. The
-      // default is the one magpie's host takes for a request that names
-      // none (accountsOf): the bare site id, else the first key by name,
-      // never the order the file happens to hold them in.
-      id ??= Object.keys(store).filter(belongs).sort((x, y) => (x === site.id ? -1 : y === site.id ? 1 : x < y ? -1 : x > y ? 1 : 0))[0] ?? site.id
-      return Object.hasOwn(store, id) ? store[id] : undefined
-    }
-    await wait(getAuth())
-    if (!sessions.has(id)) sessions.set(id, accountSession(site, client, id))
-    const fresh = sessions.get(id)
-    let { a } = await wait(fresh(getAuth))
-    const secrets = new Set([a.access, a.refresh].filter(Boolean))
-    const send = (auth) => {
-      abort.throwIfAborted()
-      const req = toolRequestInit(site, auth.access, path, body, abort)
-      return siteFetch(site, req.url, req.init, req.what)
-    }
-    try {
-      let res = await send(a)
-      // A 401 means the request was refused before execution. Transport
-      // failures and business errors are surfaced, never replayed.
-      if (res.status === 401) {
-        await res.body?.cancel()
-        ;({ a } = await wait(fresh(getAuth, a.access)))
-        secrets.add(a.access)
-        if (a.refresh) secrets.add(a.refresh)
-        res = await send(a)
-      }
-      return await parseToolEnvelope(res, site, abort)
-    } catch (e) {
-      abort.throwIfAborted()
-      e.message = redactSecrets(e.message, secrets)
-      throw e
-    }
-  }
-}
-
-export const MiniMaxCodeToolsPlugin = async (input, options = {}) => {
-  setFetchImpl(options?.fetch)
-  setNativeFetch(options?.fetch)
-  const request = createToolRequest(input)
-  const compact = { compactTools: compactToolsOn(options) }
-  return { tool: { ...createConnectorTools(request, compact).tool, ...createWebTools(request) } }
-}
-
 export const MiniMaxCodeAuthPlugin = makePlugin(SITES["minimax-code"])
 export const MiniMaxCodeGlobalAuthPlugin = makePlugin(SITES["minimax-code-global"])
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, resetCards, resetsOf, useReset, RESET_ACTION, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf, unreached, withStreamWatchdog, setPaths, setFetchImpl }
+export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, signed, md5, parseModels, planWindows, membershipOf, usageOf, resetCards, resetsOf, useReset, RESET_ACTION, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf, unreached, withStreamWatchdog, setPaths, setFetchImpl }
