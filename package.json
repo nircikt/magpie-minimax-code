@@ -1,6 +1,6 @@
 {
   "name": "magpie-minimax-code",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "MiniMax Code provider for magpie: device sign-in, credits and M Plan usage, daily check-in, off-peak activity and model catalog",
   "type": "module",
   "main": "./opencode.mjs",
